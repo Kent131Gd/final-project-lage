@@ -250,15 +250,24 @@ def login():
 def logout(): session.clear(); return redirect(url_for("home"))
 
 # ---------------------------------------------------------------- dashboards
-def income(owner_id=None):
+def income(owner_id=None, month=None):
+    """Income per venue; month ('YYYY-MM') limits it to bookings paid in that month."""
+    a = ([month + "%"] if month else []) + ([owner_id] if owner_id else [])
     return q("SELECT v.id, v.name, COUNT(b.id) n, COALESCE(SUM(b.deposit),0) gross, COALESCE(SUM(b.fee),0) fee, "
              "COALESCE(SUM(b.deposit-b.fee),0) net FROM venues v LEFT JOIN bookings b ON b.venue_id=v.id AND b.status='paid' "
-             + ("WHERE v.owner_id=? " if owner_id else "") + "GROUP BY v.id ORDER BY v.name", *([owner_id] if owner_id else []))
+             + ("AND b.paid_at LIKE ? " if month else "") + ("WHERE v.owner_id=? " if owner_id else "") + "GROUP BY v.id ORDER BY v.name", *a)
+def monthly(owner_id=None):
+    """Last 12 months of paid bookings, newest first."""
+    return q("SELECT substr(paid_at,1,7) m, COUNT(*) n, SUM(deposit) gross, SUM(fee) fee, SUM(deposit-fee) net FROM bookings "
+             "WHERE status='paid'" + (" AND owner_id=?" if owner_id else "") + " GROUP BY m ORDER BY m DESC LIMIT 12", *([owner_id] if owner_id else []))
+def get_month():
+    m = request.args.get("month", "")
+    return m if re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", m) else None
 
 @app.get("/dashboard")
 @need()
 def dash():
-    u = g.user; notes = q("SELECT * FROM notes WHERE user_id=? ORDER BY id DESC LIMIT 8", u["id"]); x = {}
+    u = g.user; notes = q("SELECT * FROM notes WHERE user_id=? ORDER BY id DESC LIMIT 8", u["id"]); x = {"month": get_month()}
     if u["role"] == "captain":
         x["bks"] = q("SELECT * FROM bookings WHERE user_id=? ORDER BY id DESC", u["id"])
     elif u["role"] == "owner":
@@ -266,9 +275,9 @@ def dash():
         x["ligas"] = q("SELECT l.*, v.name vname, (SELECT COUNT(*) FROM bookings b WHERE b.liga_id=l.id AND b.status IN('pending','paid')) taken "
                        "FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE l.owner_id=? ORDER BY l.starts", u["id"])
         x["bks"] = q("SELECT b.*, u.name cap FROM bookings b JOIN users u ON u.id=b.user_id WHERE b.owner_id=? ORDER BY b.id DESC", u["id"])
-        x["inc"] = income(u["id"]); x["teams"] = liga_teams([l["id"] for l in x["ligas"]])
+        x["inc"] = income(u["id"], x["month"]); x["mon"] = monthly(u["id"]); x["teams"] = liga_teams([l["id"] for l in x["ligas"]])
     else:
-        x["inc"] = income()
+        x["inc"] = income(None, x["month"]); x["mon"] = monthly()
         x["tot"] = one("SELECT COUNT(*) n, COALESCE(SUM(deposit),0) gross, COALESCE(SUM(fee),0) fee, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NULL THEN deposit-fee END),0) due, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NOT NULL THEN deposit-fee END),0) sent FROM bookings WHERE status='paid'")
@@ -563,6 +572,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
 .role-admin{background:#8b5cf62a;color:#c4b5fd;border-color:#8b5cf666}.role-owner{background:#22d3ee1f;color:#67e8f9;border-color:#22d3ee55}
 .role-captain{background:#ff8a3d1f;color:#ffb27a;border-color:#ff8a3d55}
+@media print{.noprint,.cta,form{display:none!important}}
 @media print{body:before,body:after,header,footer,.stepper,.paybtns,.hold{display:none!important}
   body{background:#fff;color:#000}.box,.receipt{background:none;border-color:#999;color:#000}.mut,small,.sum dt{color:#444}.receipt .ref{color:#000}}
 .fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:#cdd8f0}footer p{margin:0}
@@ -795,6 +805,12 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   <b>Nothing here yet.</b>
   {% if user.role == 'captain' %}<br><a href="{{ url_for('play') }}">Book your first court &rarr;</a>{% endif %}
 </td></tr>{% endfor %}</table></div>{% endmacro %}
+{% macro report() %}<form class="row noprint" method="get"><label>Month<input type="month" name="month" value="{{ month or '' }}"></label>
+<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small>Tip: press Ctrl+P to print this report.</small></form>
+<p class="mut">{{ 'Paid in ' ~ month if month else 'All time' }}</p>{% endmacro %}
+{% macro monm(rows) %}<div class="scroll"><table><tr><th>Month</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owners</th></tr>
+{% for r in rows %}<tr><td><a href="{{ url_for('dash', month=r.m) }}">{{ r.m }}</a></td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>
+{% else %}<tr><td colspan="5" class="empty">No paid bookings yet.</td></tr>{% endfor %}</table></div>{% endmacro %}
 {% macro incm(rows) %}<div class="scroll"><table><tr><th>Venue</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owner</th></tr>
 {% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>{% else %}<tr><td colspan="5" class="mut">No venues.</td></tr>{% endfor %}</table></div>{% endmacro %}
 {% if user.role=='captain' %}
@@ -810,7 +826,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
-<h2>Income</h2>{{ incm(inc) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
 <div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
 <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
@@ -822,7 +838,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% else %}
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
-<h2>Income per venue</h2>{{ incm(inc) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
+<h2>Income per venue</h2>{{ report() }}{{ incm(inc) }}<h2>Platform income per month</h2>{{ monm(mon) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
 <h2>User accounts</h2><div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
 <td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span></td>
 <td>{% if u.role!='admin' %}<form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""

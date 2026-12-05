@@ -90,6 +90,10 @@ class T(unittest.TestCase):
         # admin: totals, payout, roles guard
         a = self.adm.get("/dashboard").get_data(as_text=True); self.assertIn("\u20b152.00", a); self.assertIn("\u20b11,248.00", a); self.assertIn("(4%)", a)
         self.assertEqual(self.cap.get("/dashboard").status_code, 200); self.assertEqual(self.owner.post("/admin/payout/1", data={"t": tok(self.owner)}).status_code, 403)
+        m = A.today().strftime("%Y-%m"); a = self.adm.get("/dashboard?month=" + m).get_data(as_text=True)
+        self.assertIn("Paid in " + m, a); self.assertIn("Platform income per month", a)
+        self.assertIn("₱0.00", self.adm.get("/dashboard?month=2001-01").get_data(as_text=True))  # nothing paid back then
+        self.assertEqual(self.adm.get("/dashboard?month=bad").status_code, 200)
         self.assertIn("released", self.post(self.adm, f"/admin/payout/{b['id']}").get_data(as_text=True).lower())
         self.assertIn("Nothing to release", self.post(self.adm, f"/admin/payout/{b['id']}").get_data(as_text=True))
         # disable account blocks login
