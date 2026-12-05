@@ -55,7 +55,9 @@ class T(unittest.TestCase):
         self.post(self.cap2, "/book", slot_id=slot)
         ref2 = db.execute("select ref from bookings where status='pending'").fetchone()[0]
         self.assertEqual(self.cap.get("/pay/" + ref2).status_code, 404)  # not owner's booking
-        self.assertIn("Booking confirmed", self.post(self.cap2, "/pay/" + ref2, action="pay").get_data(as_text=True))
+        r = self.post(self.cap2, "/pay/" + ref2, action="pay").get_data(as_text=True)
+        self.assertIn("Booking confirmed", r); self.assertIn("You're booked!", r); self.assertIn(ref2, r)
+        self.assertEqual(self.cap.get("/booked/" + ref2).status_code, 404)  # other captains cannot see it
         self.assertEqual(db.execute("select status from slots where id=?", (slot,)).fetchone()[0], "booked")
         b = db.execute("select * from bookings where ref=?", (ref2,)).fetchone(); self.assertEqual((b["deposit"], b["fee"]), (30000, 1200))
         self.assertIn("Confirmed", self.cap2.get("/dashboard").get_data(as_text=True)); self.assertIn("New booking", self.owner.get("/dashboard").get_data(as_text=True))

@@ -427,10 +427,19 @@ def pay(ref):
         if act not in ("pay", "fail", "cancel"): abort(400)
         ok = act == "pay"
         if settle(b, ok): flash("Payment received. Booking confirmed!" if ok else "Payment failed. The slot was released." if act == "fail" else "Reservation cancelled. The slot was released.", "ok" if ok else "err")
-        else: flash("This reservation is no longer pending (the %d-minute hold may have expired)." % HOLD_MIN, "err")
-        return redirect(url_for("dash"))
+        else: flash("This reservation is no longer pending (the %d-minute hold may have expired)." % HOLD_MIN, "err"); ok = False
+        return redirect(url_for("booked", ref=ref) if ok else url_for("dash"))
     left = max(0, HOLD_MIN * 60 - int((local_now() - datetime.strptime(b["created"], TS)).total_seconds()))
     return render_template("pay.html", b=b, hold=HOLD_MIN, left=left)
+
+@app.get("/booked/<ref>")
+@need("captain")
+def booked(ref):
+    """Flowchart Fig. 3 end: confirmation the captain can show at the venue."""
+    b = one("SELECT b.*, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
+            "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
+    if b["status"] != "paid": return redirect(url_for("pay", ref=ref))
+    return render_template("booked.html", b=b)
 
 # ---------------------------------------------------------------- admin
 @app.post("/admin/user/<int:id>/toggle")
@@ -547,6 +556,8 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
 .tip{border-left:3px solid var(--lime);font-size:.92rem}
 .teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
+.done-pg{max-width:560px;margin:0 auto;text-align:center}.done-pg .receipt{text-align:left}.done-pg .cta{justify-content:center}
+.tick{display:inline-grid;place-items:center;width:4rem;height:4rem;margin:0;border-radius:50%;background:#12d18e2a;color:#4ff0b2;font-size:2rem;font-weight:900}
 .howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
 .part{margin:.6rem 0 .1rem;font-size:.8rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
@@ -747,6 +758,26 @@ T["pay.html"] = """{% extends "base.html" %}{% block t %}Pay deposit{% endblock 
   {% endif %}
   </div>
 </div>{% endblock %}"""
+T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}{% block c %}
+<section class="done-pg">
+  <p class="tick" aria-hidden="true">&#10003;</p>
+  <h1>You're booked!</h1>
+  <p class="mut">We sent a confirmation to you and to the venue owner.</p>
+  <div class="box receipt">
+    <p class="mut">Reference</p>
+    <p class="ref">{{ b.ref }}</p>
+    <h3>{{ b.label }}</h3>
+    <dl class="sum">
+      <dt>Venue</dt><dd>{{ b.vname }}</dd>
+      <dt>Address</dt><dd>{{ b.address }}</dd>
+      {% if b.day %}<dt>When</dt><dd>{{ b.day }}, {{ hl(b.hour) }} to {{ hl(b.hour + 1) }}</dd>{% endif %}
+      {% if b.team %}<dt>Team</dt><dd>{{ b.team }}</dd>{% endif %}
+      <dt>Deposit paid</dt><dd><b>{{ b.deposit|peso }}</b></dd>
+    </dl>
+    <small>Show this reference to the caretaker when you arrive. The deposit is non-refundable.</small>
+  </div>
+  <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a><a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
+</section>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
 <p class="eyebrow"><i></i> Hi, {{ user.name.split()[0] }}</p>
 <h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
