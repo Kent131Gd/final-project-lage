@@ -266,7 +266,7 @@ def dash():
         x["ligas"] = q("SELECT l.*, v.name vname, (SELECT COUNT(*) FROM bookings b WHERE b.liga_id=l.id AND b.status IN('pending','paid')) taken "
                        "FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE l.owner_id=? ORDER BY l.starts", u["id"])
         x["bks"] = q("SELECT b.*, u.name cap FROM bookings b JOIN users u ON u.id=b.user_id WHERE b.owner_id=? ORDER BY b.id DESC", u["id"])
-        x["inc"] = income(u["id"])
+        x["inc"] = income(u["id"]); x["teams"] = liga_teams([l["id"] for l in x["ligas"]])
     else:
         x["inc"] = income()
         x["tot"] = one("SELECT COUNT(*) n, COALESCE(SUM(deposit),0) gross, COALESCE(SUM(fee),0) fee, "
@@ -390,7 +390,15 @@ def book():
 def ligas():
     ls = q("SELECT l.*, v.name vname, (SELECT COUNT(*) FROM bookings b WHERE b.liga_id=l.id AND b.status IN('pending','paid')) taken "
            "FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE l.starts>=? ORDER BY l.starts", today().isoformat())
-    return render_template("ligas.html", ligas=ls)
+    return render_template("ligas.html", ligas=ls, teams=liga_teams([l["id"] for l in ls]))
+
+def liga_teams(ids):
+    """Paid teams per liga, in sign-up order: {liga_id: [team, ...]}."""
+    out = {i: [] for i in ids}
+    if ids:
+        for r in q("SELECT liga_id, team FROM bookings WHERE kind='liga' AND status='paid' AND liga_id IN (%s) ORDER BY paid_at" % ",".join("?" * len(ids)), *ids):
+            out[r["liga_id"]].append(r["team"])
+    return out
 
 @app.post("/liga/<int:id>/join")
 @need("captain")
@@ -538,6 +546,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
 .tip{border-left:3px solid var(--lime);font-size:.92rem}
+.teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
 .howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
 .part{margin:.6rem 0 .1rem;font-size:.8rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
@@ -700,6 +709,8 @@ T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{%
 <div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">&#128197; Starts {{ l.starts }}</span>
 <h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
 <p>Registration fee <b class="price">{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p><div class="bar"><span style="width:{{ [100, (l.taken * 100 // l.max_teams)]|min }}%"></span></div>
+{% if teams[l.id] %}<details class="teams"><summary>Registered teams ({{ teams[l.id]|length }})</summary>
+  <ol>{% for t in teams[l.id] %}<li>{{ t }}</li>{% endfor %}</ol></details>{% endif %}
 {% if l.taken < l.max_teams %}<p><span class="chip open">{{ l.max_teams - l.taken }} spot{{ '' if l.max_teams - l.taken == 1 else 's' }} left</span></p>{% endif %}
 {% if l.taken>=l.max_teams %}<span class="chip closed">Liga is full</span>{% elif user and user.role=='captain' %}
 <form class="inl" method="post" action="{{ url_for('join_liga', id=l.id) }}">{{ csrf() }}<label>Team name<input name="team" required minlength="2" maxlength="40"></label><button class="go">Register team</button></form>
@@ -774,7 +785,8 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
-{% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}</td></tr>{% else %}<tr><td colspan="6" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
+{% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
+  {% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td></tr>{% else %}<tr><td colspan="6" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
 <h2>Bookings</h2>{{ bk(bks, 'Captain') }}
 {% else %}
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>

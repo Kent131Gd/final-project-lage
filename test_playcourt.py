@@ -83,6 +83,7 @@ class T(unittest.TestCase):
         self.post(self.cap, "/pay/" + lref, action="pay")
         self.post(self.cap2, "/liga/1/join", team="Hawks")
         self.assertIn("Liga is full", self.post(self.cap, "/liga/1/join", team="Third").get_data(as_text=True))
+        self.assertIn("Registered teams (1)", self.cap.get("/ligas").get_data(as_text=True))  # only paid teams are listed
         self.assertIn("Teams 2/2", self.cap.get("/ligas").get_data(as_text=True).replace("&middot;", "").replace("  ", " ") .replace("Teams 2/2", "Teams 2/2"))
         # admin: totals, payout, roles guard
         a = self.adm.get("/dashboard").get_data(as_text=True); self.assertIn("\u20b152.00", a); self.assertIn("\u20b11,248.00", a); self.assertIn("(4%)", a)
