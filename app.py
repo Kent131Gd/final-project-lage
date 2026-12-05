@@ -207,10 +207,14 @@ def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[
 @app.get("/")
 def home():
     sport = request.args.get("sport"); sport = sport if sport in SPORTS else None
+    find = request.args.get("q", "").strip()[:60]; mx = toint(request.args.get("max")); where, a = [], []
+    if sport: where.append("c.sport=?"); a.append(sport)
+    if find: where.append("(v.name LIKE ? OR v.address LIKE ?)"); a += ["%" + find + "%"] * 2   # name or barangay
     vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
-           + ("WHERE c.sport=? " if sport else "") + "GROUP BY v.id ORDER BY v.name", *([sport] if sport else []))
+           + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id "
+           + ("HAVING MIN(c.rate)<=? " if mx and mx > 0 else "") + "ORDER BY v.name", *(a + ([mx * 100] if mx and mx > 0 else [])))
     stats = one("SELECT (SELECT COUNT(*) FROM venues) venues, (SELECT COUNT(*) FROM courts) courts, (SELECT COUNT(*) FROM ligas WHERE starts>=?) ligas", today().isoformat())
-    return render_template("home.html", venues=vs, sport=sport, stats=stats)
+    return render_template("home.html", venues=vs, sport=sport, stats=stats, find=find, mx=mx if mx and mx > 0 else None)
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -574,6 +578,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
 .done-pg{max-width:560px;margin:0 auto;text-align:center}.done-pg .receipt{text-align:left}.done-pg .cta{justify-content:center}
 .tick{display:inline-grid;place-items:center;width:4rem;height:4rem;margin:0;border-radius:50%;background:#12d18e2a;color:#4ff0b2;font-size:2rem;font-weight:900}
+.search label{flex:1 1 200px}
 .howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
 .part{margin:.6rem 0 .1rem;font-size:.8rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
@@ -626,8 +631,13 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
 <h2 id="venues">Find a venue</h2>
 <div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+<form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
+  <label>Venue or barangay<input type="search" name="q" value="{{ find }}" maxlength="60" placeholder="e.g. Apokon, Visayan Village"></label>
+  <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
+  <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
+</form>
 <div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
-{% else %}<p class="mut">No venues listed yet.</p>{% endfor %}</div>
+{% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
 <section class="owner-cta box">
   <div>
     <h2>Own a court in Tagum?</h2>

@@ -37,6 +37,11 @@ class T(unittest.TestCase):
         self.assertEqual(A.sqlite3.connect(A.DB).execute("select count(*) from courts").fetchone()[0], 1)
         # XSS escaped, public calendar, home
         self.assertNotIn("<b>Hoops</b>", A.app.test_client().get("/").get_data(as_text=True))
+        pubc = A.app.test_client()
+        self.assertIn("Hoops", pubc.get("/?q=tagum").get_data(as_text=True))       # address search
+        self.assertIn("No venues match", pubc.get("/?q=nowhere").get_data(as_text=True))
+        self.assertIn("No venues match", pubc.get("/?max=500").get_data(as_text=True))              # cheapest court is P600
+        self.assertIn("Hoops", pubc.get("/?max=600&sport=Basketball").get_data(as_text=True))
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
         pub = A.app.test_client().get("/venue/1?day=" + tomorrow).get_data(as_text=True)
         self.assertIn("Log in to book", pub); self.assertEqual(self.owner.get("/venue/1").status_code, 200)
