@@ -500,6 +500,18 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .row{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap;margin:.6rem 0}.sm{padding:.3rem .8rem;font-size:.85rem}
 .bar{height:9px;border-radius:9px;background:#ffffff14;overflow:hidden;margin:.6rem 0 .9rem}.bar span{display:block;height:100%;border-radius:9px;background:linear-gradient(90deg,var(--lime),var(--cy))}
 .vhead{border-radius:20px;padding:1.4rem 1.5rem;margin-bottom:1rem;position:relative;overflow:hidden}.vhead h1,.vhead p{position:relative;z-index:1;color:#fff;text-shadow:0 2px 14px #0007;margin:.2rem 0}.vhead .big{position:absolute;right:1.2rem;top:50%;transform:translateY(-50%);font-size:5rem;opacity:.35}
+.auth{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.9fr);gap:1.6rem;align-items:stretch;animation:rise .5s both}.auth .f{max-width:none}
+.auth-side{border-radius:22px;padding:2rem;position:relative;overflow:hidden;color:#fff}.auth-side .big{position:absolute;right:-.5rem;bottom:-1rem;font-size:5rem;opacity:.3;letter-spacing:-.5rem}
+.auth-side h2{margin:0 0 1rem;font-size:1.8rem;text-shadow:0 2px 14px #0006}.auth-side ul{list-style:none;padding:0;margin:0;display:grid;gap:.7rem;font-weight:700;position:relative}
+.auth-side li{background:#0003;border:1px solid #fff3;border-radius:12px;padding:.6rem .8rem;backdrop-filter:blur(6px)}
+.roles{border:0;padding:0;margin:0;display:grid;grid-template-columns:1fr 1fr;gap:.6rem}.roles legend{font-weight:700;font-size:.88rem;color:#cdd8f0;margin-bottom:.3rem}
+.role{display:block;cursor:pointer}.role input{position:absolute;opacity:0;pointer-events:none}
+.role span{display:grid;gap:.15rem;height:100%;padding:.8rem;border-radius:14px;border:1px solid #ffffff2e;background:#0a1020;font-size:1.5rem;transition:border-color .2s,box-shadow .2s,transform .2s}
+.terms{margin:0;font-size:.8rem;color:var(--mut)}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
+.role b{font-size:.95rem}.role small{font-size:.78rem;font-weight:500}.role:hover span{transform:translateY(-2px)}
+.role input:checked+span{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime),0 10px 26px -12px #c6ff3d99;background:#c6ff3d10}.role input:focus-visible+span{outline:2px solid var(--lime);outline-offset:2px}
+@media(max-width:760px){.auth-note{display:none}}
+@media(max-width:760px){.auth{grid-template-columns:1fr}.auth-side{order:-1;padding:1.3rem}.auth-side ul{display:none}.auth-side h2{margin:0}}
 @media(max-width:600px){.hero{padding:2.2rem 1.2rem}.orb{display:none}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
@@ -530,16 +542,52 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
 <div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
 {% else %}<p class="mut">No venues listed yet.</p>{% endfor %}</div>{% endblock %}"""
-T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock %}{% block c %}<h1>Create your account</h1>
-<form class="f" method="post">{{ csrf() }}<label>Full name<input name="name" required maxlength="60" autocomplete="name"></label>
-<label>Email<input type="email" name="email" required maxlength="120" autocomplete="email"></label>
-<label>Password (8+ characters)<input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password"></label>
-<label>I am a<select name="role"><option value="captain">Team captain (book courts, join ligas)</option><option value="owner">Venue owner (manage courts)</option></select></label>
-<button class="go">Sign up</button></form>{% endblock %}"""
-T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{% block c %}<h1>Welcome back</h1>
-<form class="f" method="post">{{ csrf() }}<label>Email<input type="email" name="email" required autocomplete="email"></label>
-<label>Password<input type="password" name="password" required autocomplete="current-password"></label><button class="go">Log in</button></form>
-<p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>{% endblock %}"""
+T["auth_side.html"] = """<aside class="auth-side sp-Basketball" aria-hidden="true">
+  <span class="big">{% for s in SPORTS %}{{ ICON[s] }}{% endfor %}</span>
+  <h2>Your court, your time.</h2>
+  <ul>
+    <li>&#9889; Live calendars for every venue</li>
+    <li>&#128274; Slots lock the moment you reserve</li>
+    <li>&#127942; Join local ligas with one form</li>
+    <li>&#128184; Only a {{ DEPOSIT }}% deposit to confirm</li>
+  </ul>
+  <p class="auth-note">Made for courts in Tagum City.</p>
+</aside>"""
+T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Create your account</h1>
+    <p class="mut">Free to join. Pick how you will use PlayCourt.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <fieldset class="roles"><legend>I am a</legend>
+        <label class="role"><input type="radio" name="role" value="captain" checked><span>&#127936;<b>Team captain</b><small>Book courts and join ligas</small></span></label>
+        <label class="role"><input type="radio" name="role" value="owner"><span>&#127967;<b>Venue owner</b><small>List courts and manage slots</small></span></label>
+      </fieldset>
+      <label>Full name<input name="name" required maxlength="60" autocomplete="name" placeholder="Juan Dela Cruz"></label>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <label>Password<input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"></label>
+      <p class="terms">By signing up you agree that reservation deposits are non-refundable
+        and that your details are handled under the Data Privacy Act of 2012.</p>
+      <button class="go">Sign up</button>
+    </form>
+    <p class="mut">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Welcome back</h1>
+    <p class="mut">Log in to book courts, pay deposits and see your history.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
+      <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+      <button class="go">Log in</button>
+    </form>
+    <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
 <div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
 <form class="row" method="get"><label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button></form>
