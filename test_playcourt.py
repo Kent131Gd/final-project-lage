@@ -94,4 +94,32 @@ class T(unittest.TestCase):
         self.assertEqual(self.cap.get("/dashboard", follow_redirects=False).status_code, 302)
         self.assertIn("disabled", self.post(A.app.test_client(), "/login", email="c1@x.ph", password="password1").get_data(as_text=True))
         self.assertEqual(self.adm.get("/venue/999").status_code, 404)
+
+    def test_z_hardening(self):
+        # non-ASCII CSRF token must be a clean 400, not a crash
+        c = A.app.test_client(); c.get("/")
+        self.assertEqual(c.post("/login", data={"t": "\u00e9"}).status_code, 400)
+        # wrong method gets a friendly page
+        r = c.get("/logout"); self.assertEqual(r.status_code, 405); self.assertIn("405", r.get_data(as_text=True))
+        # open redirect via backslash is blocked
+        c2 = A.app.test_client(); self.reg(c2, "Cap Three", "c3@x.ph", "captain")
+        c3 = A.app.test_client(); c3.get("/")
+        r = c3.post("/login?next=/%5Cevil.com", data={"t": tok(c3), "email": "c3@x.ph", "password": "password1"})
+        self.assertNotIn("evil", r.headers["Location"])
+        # absurd ids are 404, not 500
+        self.assertEqual(c2.post("/book", data={"t": tok(c2), "slot_id": "9" * 30}).status_code, 404)
+        # logged-in non-captains are not told to "log in"
+        o2 = A.app.test_client(); self.reg(o2, "Other Owner", "o2@x.ph", "owner")
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        self.assertNotIn("Log in to book", o2.get("/venue/1?day=" + tomorrow).get_data(as_text=True))
+        # slot hoarding is capped at 3 unpaid holds
+        db = sqlite3.connect(A.DB)
+        days = [(date.today() + timedelta(days=n)).isoformat() for n in (2, 3)]
+        for d_ in days: o2.get("/venue/1?day=" + d_)
+        ids = [r[0] for r in db.execute("select id from slots where day in (?,?) and status='open' order by day, hour", days)]
+        for i in ids[:3]: self.assertIn("Pay your deposit", self.post(c2, "/book", slot_id=i).get_data(as_text=True))
+        self.assertIn("unpaid reservations", self.post(c2, "/book", slot_id=ids[3]).get_data(as_text=True))
+        # cancelling frees the slot
+        ref = db.execute("select ref from bookings where status='pending' and user_id=(select id from users where email='c3@x.ph') limit 1").fetchone()[0]
+        self.assertIn("cancelled", self.post(c2, "/pay/" + ref, action="cancel").get_data(as_text=True))
 if __name__ == "__main__": unittest.main(verbosity=2)

@@ -2,12 +2,13 @@
 
 Run:  pip install flask   ->   python app.py [--demo]   ->   http://127.0.0.1:5000
 Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD to choose it.
-Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY.
+Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
+     PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
 import os, re, secrets, sqlite3, sys
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
 from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort
 from jinja2 import DictLoader
@@ -16,11 +17,18 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("PLAYCOURT_DB", os.path.join(HERE, "playcourt.db"))
-FEE_PCT = min(5.0, max(3.0, float(os.environ.get("PLAYCOURT_FEE_PCT", "4"))))  # platform fee, 3-5%
+def _pct():
+    try: p = float(os.environ.get("PLAYCOURT_FEE_PCT", "4"))
+    except ValueError: p = 4.0
+    return 4.0 if p != p else min(5.0, max(3.0, p))
+FEE_PCT = _pct()  # platform fee, 3-5%
+TZ = timezone(timedelta(hours=float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))))  # server clock may be UTC; venues are in PH time
+MAX_HOLDS = 3      # unpaid reservations one captain may hold at once (stops slot hoarding)
 DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
 HOLD_MIN = 10      # minutes a pending slot stays locked
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
+ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
@@ -44,35 +52,50 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
+CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
+CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
+CREATE INDEX IF NOT EXISTS bk_hold ON bookings(status, created);
+CREATE INDEX IF NOT EXISTS sl_day ON slots(day);
+CREATE INDEX IF NOT EXISTS nt_user ON notes(user_id, id);
 """
 
 # ---------------------------------------------------------------- helpers
-def now(): return datetime.now().strftime(TS)
+def local_now(): return datetime.now(TZ).replace(tzinfo=None)
+def today(): return local_now().date()
+def now(): return local_now().strftime(TS)
 def peso(c): return "\u20b1{:,.2f}".format((c or 0) / 100)
 def hl(h):
     h = h % 24 if h != 24 else 0
     return "%d:00 %s" % (h % 12 or 12, "AM" if h < 12 else "PM")
 def toint(x):
-    try: return int(str(x).strip())
+    try: v = int(str(x).strip())
     except (TypeError, ValueError): return None
+    return v if abs(v) < 2**31 else None   # keeps absurd ids away from SQLite (OverflowError -> 500)
 def cents(x):
-    try: d = Decimal(str(x).strip().replace(",", ""))
+    x = str(x).strip().replace(",", "")
+    if len(x) > 20: return None
+    try: d = Decimal(x)
     except InvalidOperation: return None
     if not d.is_finite(): return None
     c = int((d * 100).to_integral_value())
     return c if 100 <= c <= 10_000_000 else None   # P1 - P100,000
-def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= datetime.now()
-def split_fee(dep): fee = round(dep * FEE_PCT / 100); return fee, dep - fee
+def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= local_now()
+def split_fee(dep):
+    fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
 
 app = Flask(__name__)
 def _secret():
     if os.environ.get("SECRET_KEY"): return os.environ["SECRET_KEY"]
     p = os.path.join(HERE, ".secret")
-    if not os.path.exists(p):
-        with open(p, "w") as f: f.write(secrets.token_hex(32))
-    return open(p).read().strip()
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # owner-only, race-safe
+        with os.fdopen(fd, "w") as f: f.write(secrets.token_hex(32))
+    except FileExistsError: pass
+    with open(p) as f: return f.read().strip()
 app.config.update(SECRET_KEY=_secret(), SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True,
-                  MAX_CONTENT_LENGTH=64 * 1024)
+                  SESSION_COOKIE_SECURE=os.environ.get("PLAYCOURT_HTTPS") == "1",
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=64 * 1024)
 
 def db():
     if "db" not in g:
@@ -100,10 +123,14 @@ def release(b, status):
         if d.execute("UPDATE bookings SET status=? WHERE id=? AND status='pending'", (status, b["id"])).rowcount and b["slot_id"]:
             d.execute("UPDATE slots SET status='open' WHERE id=? AND status='pending'", (b["slot_id"],))
 def expire():
-    cut = (datetime.now() - timedelta(minutes=HOLD_MIN)).strftime(TS)
+    cut = (local_now() - timedelta(minutes=HOLD_MIN)).strftime(TS)
     for b in q("SELECT id,slot_id FROM bookings WHERE status='pending' AND created<?", cut): release(b, "expired")
 
 def ensure_slots(v, day):
+    n = one("SELECT (SELECT COUNT(*) FROM courts WHERE venue_id=?) * ? ", v["id"], v["close_h"] - v["open_h"])[0]
+    have = one("SELECT COUNT(*) FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day=? AND s.hour>=? AND s.hour<?",
+               v["id"], day, v["open_h"], v["close_h"])[0]
+    if have >= n: return      # GET requests only take the write lock when slots are actually missing
     with tx() as d:
         for c in d.execute("SELECT id FROM courts WHERE venue_id=?", (v["id"],)).fetchall():
             for h in range(v["open_h"], v["close_h"]):
@@ -126,6 +153,14 @@ def settle(b, ok):
 
 # ---------------------------------------------------------------- auth plumbing
 FAILS = {}
+DUMMY_HASH = generate_password_hash("not-a-real-password")   # equalises timing so unknown emails cannot be probed
+def prune_fails():
+    if len(FAILS) > 2000:   # the lockout table must not grow forever
+        cut = datetime.now() - timedelta(minutes=5)
+        for k in [k for k, v in FAILS.items() if not v or v[-1] < cut]: FAILS.pop(k, None)
+def safe_next(n):
+    ok = n.startswith("/") and not n.startswith("//") and not any(c in n for c in "\\\r\n")   # "/\\evil.com" is an open redirect in browsers
+    return n if ok else url_for("dash")
 @app.before_request
 def _pre():
     session.setdefault("t", secrets.token_hex(16))
@@ -134,17 +169,18 @@ def _pre():
         u = one("SELECT * FROM users WHERE id=? AND active=1", session["uid"])
         if u: g.user = u
         else: session.pop("uid", None)
-    if request.method == "POST" and not secrets.compare_digest(request.form.get("t", ""), session["t"]): abort(400)
+    if request.method == "POST" and not secrets.compare_digest(request.form.get("t", "").encode(), session["t"].encode()): abort(400)
     expire()
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
                       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"})
+    if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
     return r
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, SPORTS=SPORTS, FEE="%g" % FEE_PCT, today=date.today().isoformat())
+                peso=peso, hl=hl, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -157,10 +193,15 @@ def need(*roles):
             return f(*a, **k)
         return w
     return deco
-@app.errorhandler(400)
-@app.errorhandler(403)
-@app.errorhandler(404)
-def _err(e): return render_template("err.html", e=e), e.code
+ERR = {400: "The form expired. Go back, refresh and try again.", 403: "You do not have access to this page.", 404: "We could not find that page.",
+       405: "That action is not allowed here.", 413: "That request was too large.", 500: "Something went wrong on our side. Please try again.",
+       503: "The database is busy. Please try again in a moment."}
+def _err(e):
+    code = getattr(e, "code", None) or 500
+    return render_template("err.html", code=code, name=getattr(e, "name", "Error"), msg=ERR.get(code, "Something went wrong.")), code
+for _c in (400, 403, 404, 405, 413, 500): app.register_error_handler(_c, _err)
+@app.errorhandler(sqlite3.OperationalError)
+def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[503]), 503
 
 # ---------------------------------------------------------------- public + auth
 @app.get("/")
@@ -168,7 +209,8 @@ def home():
     sport = request.args.get("sport"); sport = sport if sport in SPORTS else None
     vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
            + ("WHERE c.sport=? " if sport else "") + "GROUP BY v.id ORDER BY v.name", *([sport] if sport else []))
-    return render_template("home.html", venues=vs, sport=sport)
+    stats = one("SELECT (SELECT COUNT(*) FROM venues) venues, (SELECT COUNT(*) FROM courts) courts, (SELECT COUNT(*) FROM ligas WHERE starts>=?) ligas", today().isoformat())
+    return render_template("home.html", venues=vs, sport=sport, stats=stats)
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -191,13 +233,14 @@ def register():
 def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower(); key = (email, request.remote_addr)
+        prune_fails()
         tries = [t for t in FAILS.get(key, []) if t > datetime.now() - timedelta(minutes=5)]
         u = one("SELECT * FROM users WHERE email=?", email)
+        good = check_password_hash(u["pw"] if u else DUMMY_HASH, request.form.get("password", "")) and bool(u and u["active"])
         if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
-        elif u and u["active"] and check_password_hash(u["pw"], request.form.get("password", "")):
-            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep; session["uid"] = u["id"]
-            nxt = request.args.get("next", "")
-            return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else url_for("dash"))
+        elif good:
+            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep; session["uid"] = u["id"]; session.permanent = True
+            return redirect(safe_next(request.args.get("next", "")))
         else:
             FAILS[key] = tries + [datetime.now()]
             flash("Account not found, wrong password, or account disabled.", "err")
@@ -235,7 +278,7 @@ def dash():
 
 # ---------------------------------------------------------------- venues, calendar, owner tools
 def get_day():
-    lo, hi = date.today(), date.today() + timedelta(days=30)
+    lo, hi = today(), today() + timedelta(days=30)
     try: d = datetime.strptime(request.args.get("day", ""), "%Y-%m-%d").date()
     except ValueError: d = lo
     return min(max(d, lo), hi), lo, hi
@@ -291,7 +334,7 @@ def toggle_slot(id):
 def add_liga():
     f = request.form; v = own_venue(toint(f.get("venue_id")) or 0); name = f.get("name", "").strip()
     fee, m = cents(f.get("fee")), toint(f.get("max_teams")); st = f.get("starts", "")
-    try: ok_date = datetime.strptime(st, "%Y-%m-%d").date() >= date.today()
+    try: ok_date = datetime.strptime(st, "%Y-%m-%d").date() >= today()
     except ValueError: ok_date = False
     if not (2 <= len(name) <= 80 and f.get("sport") in SPORTS and fee and m and 2 <= m <= 64 and ok_date):
         flash("Check the liga name, sport, start date (today or later), fee and team limit (2-64).", "err")
@@ -301,7 +344,8 @@ def add_liga():
     return redirect(url_for("dash"))
 
 # ---------------------------------------------------------------- booking (Fig. 2) and payment (Fig. 3)
-def new_ref(): return "PC-" + secrets.token_hex(3).upper()
+def new_ref(): return "PC-" + secrets.token_hex(4).upper()
+def holds(d): return d.execute("SELECT COUNT(*) FROM bookings WHERE user_id=? AND status='pending'", (g.user["id"],)).fetchone()[0]
 
 @app.post("/book")
 @need("captain")
@@ -313,9 +357,10 @@ def book():
         if not s: abort(404)
         back = url_for("venue", id=s["vid"], day=s["day"])
         if past(s["day"], s["hour"]): flash("That time has already passed.", "err"); return redirect(back)
+        if holds(d) >= MAX_HOLDS: flash("You already have %d unpaid reservations. Pay or cancel one first." % MAX_HOLDS, "err"); return redirect(url_for("dash"))
         if d.execute("UPDATE slots SET status='pending' WHERE id=? AND status='open'", (sid,)).rowcount != 1:   # atomic lock
             flash("Sorry, that slot is no longer available.", "err"); return redirect(back)
-        dep = round(s["rate"] * DEPOSIT_PCT / 100); fee, _ = split_fee(dep)
+        dep = (s["rate"] * DEPOSIT_PCT + 50) // 100; fee, _ = split_fee(dep)
         d.execute("INSERT INTO bookings(ref,user_id,owner_id,venue_id,kind,slot_id,label,deposit,fee,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
                   (ref, g.user["id"], s["owner_id"], s["vid"], "court", sid, "%s, %s on %s at %s" % (s["vname"], s["cname"], s["day"], hl(s["hour"])), dep, fee, now()))
     return redirect(url_for("pay", ref=ref))
@@ -323,7 +368,7 @@ def book():
 @app.get("/ligas")
 def ligas():
     ls = q("SELECT l.*, v.name vname, (SELECT COUNT(*) FROM bookings b WHERE b.liga_id=l.id AND b.status IN('pending','paid')) taken "
-           "FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE l.starts>=? ORDER BY l.starts", date.today().isoformat())
+           "FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE l.starts>=? ORDER BY l.starts", today().isoformat())
     return render_template("ligas.html", ligas=ls)
 
 @app.post("/liga/<int:id>/join")
@@ -335,7 +380,8 @@ def join_liga(id):
         l = d.execute("SELECT * FROM ligas WHERE id=?", (id,)).fetchone() or abort(404)
         taken = d.execute("SELECT COUNT(*) n FROM bookings WHERE liga_id=? AND status IN('pending','paid')", (id,)).fetchone()["n"]
         dup = d.execute("SELECT 1 FROM bookings WHERE liga_id=? AND status IN('pending','paid') AND lower(team)=lower(?)", (id, team)).fetchone()
-        if l["starts"] < date.today().isoformat(): flash("This liga has already started.", "err"); return redirect(url_for("ligas"))
+        if l["starts"] < today().isoformat(): flash("This liga has already started.", "err"); return redirect(url_for("ligas"))
+        if holds(d) >= MAX_HOLDS: flash("You already have %d unpaid reservations. Pay or cancel one first." % MAX_HOLDS, "err"); return redirect(url_for("dash"))
         if taken >= l["max_teams"]: flash("Liga is full.", "err"); return redirect(url_for("ligas"))
         if dup: flash("That team name is already registered in this liga.", "err"); return redirect(url_for("ligas"))
         fee, _ = split_fee(l["fee"])
@@ -348,9 +394,10 @@ def join_liga(id):
 def pay(ref):
     b = one("SELECT * FROM bookings WHERE ref=? AND user_id=?", ref, g.user["id"]) or abort(404)
     if request.method == "POST":
-        if request.form.get("action") not in ("pay", "fail"): abort(400)
-        ok = request.form["action"] == "pay"
-        if settle(b, ok): flash("Payment received. Booking confirmed!" if ok else "Payment failed. The slot was released.", "ok" if ok else "err")
+        act = request.form.get("action")
+        if act not in ("pay", "fail", "cancel"): abort(400)
+        ok = act == "pay"
+        if settle(b, ok): flash("Payment received. Booking confirmed!" if ok else "Payment failed. The slot was released." if act == "fail" else "Reservation cancelled. The slot was released.", "ok" if ok else "err")
         else: flash("This reservation is no longer pending (the %d-minute hold may have expired)." % HOLD_MIN, "err")
         return redirect(url_for("dash"))
     return render_template("pay.html", b=b, hold=HOLD_MIN)
@@ -367,51 +414,99 @@ def toggle_user(id):
 @app.post("/admin/payout/<int:id>")
 @need("admin")
 def payout(id):
-    n = ex("UPDATE bookings SET payout_at=? WHERE id=? AND status='paid' AND payout_at IS NULL", now(), id).rowcount
-    if n:
-        b = one("SELECT * FROM bookings WHERE id=?", id)
-        with tx() as d: note(d, b["owner_id"], "Payout of %s for %s has been released." % (peso(b["deposit"] - b["fee"]), b["ref"]))
+    with tx() as d:   # release + owner notification succeed or fail together
+        n = d.execute("UPDATE bookings SET payout_at=? WHERE id=? AND status='paid' AND payout_at IS NULL", (now(), id)).rowcount
+        if n:
+            b = d.execute("SELECT * FROM bookings WHERE id=?", (id,)).fetchone()
+            note(d, b["owner_id"], "Payout of %s for %s has been released." % (peso(b["deposit"] - b["fee"]), b["ref"]))
     flash("Payout marked as released." if n else "Nothing to release.", "ok" if n else "err")
     return redirect(url_for("dash"))
 
 # ---------------------------------------------------------------- templates
-CSS = """:root{--ink:#10201a;--g:#0f5132;--g2:#157347;--lime:#c6f432;--bg:#f4f7f2;--mut:#5d6b64;--line:#dbe4dc;--red:#b3261e}
-*{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-header{background:var(--ink);display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.8rem 1.2rem}
-.brand{color:#fff;font-weight:800;font-size:1.35rem;text-decoration:none;letter-spacing:-.5px}.brand b{color:var(--lime)}
-nav{display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:center}nav a,nav button{color:#d7e5dc;text-decoration:none;background:none;border:0;font:inherit;cursor:pointer;padding:0}nav a:hover,nav button:hover{color:var(--lime)}
-main{max-width:1050px;margin:0 auto;padding:1.4rem 1rem 3rem}footer{text-align:center;color:var(--mut);font-size:.85rem;padding:1.5rem}
-h1{font-size:1.9rem;letter-spacing:-.5px;margin:.2rem 0 .6rem}h2{margin:1.8rem 0 .6rem;font-size:1.3rem}h3{margin:.2rem 0}.mut,small{color:var(--mut)}
-.hero{background:linear-gradient(135deg,var(--g),#0a3622);color:#fff;border-radius:18px;padding:2.2rem 1.6rem;margin-bottom:1.2rem}.hero h1{font-size:2.3rem;color:#fff}.hero em{color:var(--lime);font-style:normal}.hero p{max-width:560px;color:#e1ece5}
-.btn,button.btn,.go{display:inline-block;background:var(--lime);color:var(--ink);font-weight:700;border:0;border-radius:10px;padding:.55rem 1.1rem;text-decoration:none;cursor:pointer;font-size:1rem}
-.btn.ghost{background:transparent;color:#fff;border:2px solid #fff3}.btn.dark,.go{background:var(--g);color:#fff}.btn.warn{background:#fff;color:var(--red);border:1px solid var(--red)}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:1rem}.card,.box{background:#fff;border:1px solid var(--line);border-radius:14px;padding:1rem 1.1rem;color:inherit;text-decoration:none}a.card:hover{border-color:var(--g2);transform:translateY(-2px)}
-.box{margin:.8rem 0}.tabs{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}.tabs a{padding:.3rem .9rem;border-radius:99px;border:1px solid var(--line);background:#fff;color:var(--ink);text-decoration:none}.tabs a.on{background:var(--g);color:#fff;border-color:var(--g)}
-.fl{padding:.7rem 1rem;border-radius:10px;margin:0 0 1rem;font-weight:600}.fl.ok{background:#dcf5e3;color:#0b5a2a}.fl.err{background:#fde4e2;color:var(--red)}
-form.f{display:grid;gap:.7rem;max-width:440px}form.inl{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end}label{font-weight:600;font-size:.9rem;display:grid;gap:.25rem}
-input,select{font:inherit;padding:.55rem .7rem;border:1px solid #b9c7bd;border-radius:9px;background:#fff;min-width:0}input:focus,select:focus,button:focus-visible,a:focus-visible{outline:3px solid var(--lime);outline-offset:1px}
-.scroll{overflow-x:auto;background:#fff;border:1px solid var(--line);border-radius:14px}table{border-collapse:collapse;width:100%}th,td{padding:.55rem .7rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;font-size:.93rem}th small{display:block;font-weight:400}
-.grid td,.grid th{text-align:center}.grid th:first-child{text-align:left}.chip{display:inline-block;min-width:78px;padding:.2rem .6rem;border-radius:99px;font-size:.8rem;font-weight:700;text-align:center}
-.open{background:#dcf5e3;color:#0b5a2a}.pending,.pend{background:#fff0c2;color:#7a5600}.booked,.paid{background:#e4e7ea;color:#39424a}.closed,.past,.expired,.failed{background:#f3e3e2;color:#8a2b25}.past{background:#eee;color:#888}.paid{background:#dcf5e3;color:#0b5a2a}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.8rem}.stat b{display:block;font-size:1.5rem}.row{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap;margin:.6rem 0}.sm{padding:.25rem .7rem;font-size:.85rem}
-@media(max-width:560px){.hero h1{font-size:1.7rem}}"""
+CSS = """:root{--bg:#060a13;--bg2:#0e1526;--ink:#eef3ff;--mut:#9aa6c2;--line:#ffffff1a;--lime:#c6ff3d;--cy:#22d3ee;--vi:#8b5cf6;--pk:#ff3d9a;--or:#ff8a3d;--red:#ff6b7a;--g:#12d18e}
+*{box-sizing:border-box}html{color-scheme:dark;scroll-behavior:smooth}
+body{margin:0;font:16px/1.55 ui-rounded,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;overflow-x:hidden}
+body:before,body:after{content:"";position:fixed;z-index:-1;width:62vmax;height:62vmax;border-radius:50%;filter:blur(100px);opacity:.38;animation:drift 20s ease-in-out infinite alternate;pointer-events:none}
+body:before{background:var(--vi);top:-26vmax;left:-18vmax}body:after{background:var(--cy);bottom:-32vmax;right:-22vmax;opacity:.24;animation-delay:-10s}
+@keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.18)}}@keyframes rise{from{opacity:0;transform:translateY(22px)}}
+@keyframes shine{to{background-position:200% center}}@keyframes bounce{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-28px) rotate(20deg)}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 #c6ff3daa}100%{box-shadow:0 0 0 20px #c6ff3d00}}@keyframes marq{to{transform:translateX(-50%)}}@keyframes blink{50%{opacity:.3}}
+@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
+@keyframes squash{0%,100%{transform:scaleX(1);opacity:.5}50%{transform:scaleX(.55);opacity:.2}}
+a{color:var(--cy)}
+header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.75rem 1.2rem;background:#060a13b8;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.brand{font-weight:900;font-size:1.45rem;letter-spacing:-.5px;text-decoration:none;color:#fff}.brand b{background:linear-gradient(90deg,var(--lime),var(--cy));-webkit-background-clip:text;background-clip:text;color:transparent}.brand i{display:inline-block;font-style:normal;animation:hop 2.4s ease-in-out infinite}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;align-items:center}nav a,nav button{color:#cdd8f0;text-decoration:none;background:none;border:0;font:inherit;font-weight:600;cursor:pointer;padding:0;transition:color .2s}nav a:hover,nav button:hover{color:var(--lime)}nav .who{color:var(--mut);font-size:.9rem}
+nav a.btn{color:var(--ink);padding:.35rem .95rem}nav a.btn:hover{color:var(--ink)}
+main{max-width:1100px;margin:0 auto;padding:1.4rem 1rem 3rem}footer{text-align:center;color:var(--mut);font-size:.85rem;padding:2rem 1rem;border-top:1px solid var(--line)}
+h1{font-size:2rem;letter-spacing:-1px;margin:.2rem 0 .6rem;line-height:1.1}h2{margin:2.2rem 0 .8rem;font-size:1.45rem;letter-spacing:-.4px}h3{margin:.2rem 0}.mut,small{color:var(--mut)}
+.hero{position:relative;overflow:hidden;border-radius:26px;padding:3.2rem 2rem;margin-bottom:1.2rem;border:1px solid #ffffff26;background:radial-gradient(circle at 85% 20%,#8b5cf655,transparent 45%),radial-gradient(circle at 10% 90%,#22d3ee33,transparent 45%),linear-gradient(135deg,#101a33,#0a1022);animation:rise .7s both}
+.hero:after{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(90deg,#ffffff07 0 1px,transparent 1px 70px),repeating-linear-gradient(0deg,#ffffff07 0 1px,transparent 1px 70px);mask-image:radial-gradient(circle at 70% 40%,#000,transparent 70%);-webkit-mask-image:radial-gradient(circle at 70% 40%,#000,transparent 70%)}
+.hero-in{position:relative;z-index:1;max-width:640px}.hero h1{font-size:clamp(2.5rem,7vw,4.6rem);letter-spacing:-2.5px;line-height:1;margin:.9rem 0}
+.hero em{font-style:normal;background:linear-gradient(90deg,var(--lime),var(--cy),var(--pk),var(--lime));background-size:200% auto;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 5s linear infinite}
+.hero p{color:#c4cfe8;font-size:1.12rem;max-width:520px}.eyebrow{display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .85rem;border-radius:99px;background:#ffffff12;border:1px solid var(--line);font-size:.85rem;font-weight:700;color:#dfe8ff}
+.eyebrow i{width:.55rem;height:.55rem;border-radius:50%;background:var(--lime);animation:blink 1.3s infinite;box-shadow:0 0 10px var(--lime)}
+.cta{display:flex;flex-wrap:wrap;gap:.8rem;margin:1.4rem 0}.pills{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0}.pills li{padding:.3rem .8rem;border-radius:99px;background:#ffffff10;border:1px solid var(--line);font-size:.88rem;font-weight:600}
+.orb{position:absolute;right:6%;top:50%;margin-top:-90px;width:180px;text-align:center;z-index:1}.orb span{display:block;font-size:8rem;line-height:1;animation:bounce 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
+.marq{overflow:hidden;margin:1.2rem 0;border-block:1px solid var(--line);padding:.7rem 0;background:#ffffff08;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);-webkit-mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}
+.marq div{display:flex;gap:2.5rem;width:max-content;animation:marq 28s linear infinite}.marq span{font-weight:900;letter-spacing:.14em;font-size:.95rem;color:#cfd9f3;white-space:nowrap}
+.btn,button.btn,.go{display:inline-block;background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;font-weight:800;border:0;border-radius:12px;padding:.6rem 1.2rem;text-decoration:none;cursor:pointer;font:inherit;font-weight:800;box-shadow:0 8px 24px -8px #c6ff3d99;transition:transform .18s,box-shadow .18s,filter .18s}
+.btn:hover,.go:hover{transform:translateY(-3px) scale(1.03);box-shadow:0 14px 30px -8px #c6ff3dcc;filter:brightness(1.07)}.btn:active,.go:active{transform:translateY(0) scale(.98)}
+.btn.big{padding:.9rem 1.7rem;font-size:1.1rem;border-radius:15px}.pulse{animation:pulse 1.8s infinite}
+.btn.ghost{background:#ffffff0f;color:#fff;border:1px solid #ffffff44;box-shadow:none}.btn.ghost:hover{background:#ffffff1f;box-shadow:none}
+.btn.dark{background:linear-gradient(135deg,var(--vi),var(--pk));color:#fff;box-shadow:0 8px 24px -8px #8b5cf6cc}.btn.warn{background:#ff6b7a14;color:var(--red);border:1px solid #ff6b7a88;box-shadow:none}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:1.1rem}.card,.box{background:linear-gradient(160deg,#ffffff12,#ffffff06);border:1px solid var(--line);border-radius:18px;padding:1.05rem 1.15rem;color:inherit;text-decoration:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.cards .card{animation:rise .6s both;transition:transform .25s,border-color .25s,box-shadow .25s}.cards .card:nth-child(2){animation-delay:.08s}.cards .card:nth-child(3){animation-delay:.16s}.cards .card:nth-child(4){animation-delay:.24s}.cards .card:nth-child(n+5){animation-delay:.32s}
+a.card:hover{transform:translateY(-8px) rotate(-.4deg);border-color:var(--lime);box-shadow:0 22px 44px -18px #c6ff3d66}.box{margin:.8rem 0}
+.vb{height:104px;border-radius:13px;margin-bottom:.9rem;display:flex;align-items:center;justify-content:center;gap:.6rem;font-size:2.6rem;position:relative;overflow:hidden}.vb:after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 20% 0,#fff5,transparent 55%)}
+.sp-Basketball{background:linear-gradient(135deg,#ff8a3d,#ff3d9a)}.sp-Badminton{background:linear-gradient(135deg,#22d3ee,#8b5cf6)}.sp-Futsal{background:linear-gradient(135deg,#12d18e,#22d3ee)}.sp-Pickleball{background:linear-gradient(135deg,#c6ff3d,#12d18e)}
+.price{color:var(--lime)}.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}.num{display:inline-grid;place-items:center;width:2.2rem;height:2.2rem;border-radius:50%;background:linear-gradient(135deg,var(--lime),var(--cy));color:#0a1200;font-weight:900;margin-bottom:.4rem}
+.tabs{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}.tabs a{padding:.4rem 1rem;border-radius:99px;border:1px solid var(--line);background:#ffffff0c;color:var(--ink);text-decoration:none;font-weight:600;transition:all .2s}.tabs a:hover{border-color:var(--lime);transform:translateY(-2px)}.tabs a.on{background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;border-color:transparent;box-shadow:0 6px 20px -6px #c6ff3d99}
+.fl{padding:.75rem 1rem;border-radius:12px;margin:0 0 1rem;font-weight:700;animation:rise .4s both}.fl.ok{background:#12d18e22;color:#5df5bb;border:1px solid #12d18e66}.fl.err{background:#ff6b7a1f;color:#ff9aa5;border:1px solid #ff6b7a66}
+form.f{display:grid;gap:.8rem;max-width:440px;padding:1.5rem;background:linear-gradient(160deg,#ffffff14,#ffffff06);border:1px solid var(--line);border-radius:20px}form.inl{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}label{font-weight:700;font-size:.88rem;display:grid;gap:.3rem;color:#cdd8f0}
+input,select{font:inherit;padding:.6rem .75rem;border:1px solid #ffffff2e;border-radius:11px;background:#0a1020;color:var(--ink);min-width:0}input::placeholder{color:#66718c}
+input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--lime);outline-offset:2px;box-shadow:0 0 18px #c6ff3d55}
+.scroll{overflow-x:auto;background:#ffffff08;border:1px solid var(--line);border-radius:18px}table{border-collapse:collapse;width:100%}th,td{padding:.65rem .8rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;font-size:.93rem}tr:last-child td{border-bottom:0}
+th{color:var(--mut);font-weight:800;text-transform:uppercase;font-size:.72rem;letter-spacing:.07em}th small{display:block;font-weight:500;text-transform:none;letter-spacing:0;font-size:.78rem}tbody tr:hover td,.grid tr:hover td{background:#ffffff08}
+.grid td,.grid th{text-align:center}.grid th:first-child{text-align:left}
+.chip{display:inline-block;min-width:80px;padding:.25rem .65rem;border-radius:99px;font:inherit;font-size:.8rem;font-weight:800;text-align:center;border:1px solid transparent;text-decoration:none;cursor:default}
+button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}button.chip:hover,a.chip:hover{transform:scale(1.08);box-shadow:0 0 18px currentColor}
+.open{background:#12d18e24;color:#4ff0b2;border-color:#12d18e66}.chip.open:before{content:"";display:inline-block;width:.42rem;height:.42rem;border-radius:50%;background:#4ff0b2;margin-right:.35rem;vertical-align:middle;animation:blink 1.4s infinite}
+.pending,.pend{background:#ffc93c1f;color:#ffd666;border-color:#ffc93c66}.booked{background:#ffffff14;color:#aab4cf;border-color:#ffffff22}.paid{background:#12d18e24;color:#4ff0b2;border-color:#12d18e66}
+.closed,.expired,.failed{background:#ff6b7a1c;color:#ff9aa5;border-color:#ff6b7a55}.past{background:#ffffff08;color:#667290;border-color:transparent}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.9rem}.stat b{display:block;font-size:1.8rem;letter-spacing:-1px;background:linear-gradient(90deg,var(--lime),var(--cy));-webkit-background-clip:text;background-clip:text;color:transparent}
+.row{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap;margin:.6rem 0}.sm{padding:.3rem .8rem;font-size:.85rem}
+.bar{height:9px;border-radius:9px;background:#ffffff14;overflow:hidden;margin:.6rem 0 .9rem}.bar span{display:block;height:100%;border-radius:9px;background:linear-gradient(90deg,var(--lime),var(--cy))}
+.vhead{border-radius:20px;padding:1.4rem 1.5rem;margin-bottom:1rem;position:relative;overflow:hidden}.vhead h1,.vhead p{position:relative;z-index:1;color:#fff;text-shadow:0 2px 14px #0007;margin:.2rem 0}.vhead .big{position:absolute;right:1.2rem;top:50%;transform:translateY(-50%);font-size:5rem;opacity:.35}
+@media(max-width:600px){.hero{padding:2.2rem 1.2rem}.orb{display:none}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
-T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a13">
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
-<header><a class="brand" href="{{ url_for('home') }}">Play<b>Court</b></a><nav>
+<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
 <a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>
-{% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span style="color:#8fa89a">{{ user.name }}</span>
+{% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
 <form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
-{% else %}<a href="{{ url_for('login') }}">Log in</a><a href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
+{% else %}<a href="{{ url_for('login') }}">Log in</a><a class="btn" href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
 <main>{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
-<footer>PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</footer></body></html>"""
-T["err.html"] = """{% extends "base.html" %}{% block c %}<h1>{{ e.code }} &middot; {{ e.name }}</h1><p>{{ {400:'The form expired. Go back, refresh and try again.',403:'You do not have access to this page.',404:'We could not find that page.'}[e.code] }}</p><a class="btn dark" href="{{ url_for('home') }}">Back home</a>{% endblock %}"""
+<footer>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</footer></body></html>"""
+T["err.html"] = """{% extends "base.html" %}{% block c %}<h1>{{ code }} &middot; {{ name }}</h1><p class="mut">{{ msg }}</p><a class="btn" href="{{ url_for('home') }}">Back home</a>{% endblock %}"""
 T["home.html"] = """{% extends "base.html" %}{% block c %}
-<section class="hero"><h1>Book the court. <em>Skip the texts.</em></h1><p>Reserve basketball, badminton, futsal and pickleball courts in Tagum City and register your team in local ligas. Live calendars, no double bookings.</p>
-<a class="btn" href="{{ url_for('register') }}">Get started</a> <a class="btn ghost" href="{{ url_for('ligas') }}">Browse ligas</a></section>
-<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}">All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}">{{ s }}</a>{% endfor %}</div>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>{{ v.sports.replace(',', ' · ') }}</p><p><b>from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
+<section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
+<h1>Book the court.<br><em>Own the game.</em></h1>
+<p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
+<div class="cta">{% if user %}<a class="btn big pulse" href="{{ url_for('dash') }}">Open my dashboard</a>{% else %}<a class="btn big pulse" href="{{ url_for('register') }}">Get started free</a>{% endif %}<a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
+<ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
+<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
+<div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
+<div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
+<h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
+<div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
+<div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
+<h2 id="venues">Find a venue</h2>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
 {% else %}<p class="mut">No venues listed yet.</p>{% endfor %}</div>{% endblock %}"""
 T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock %}{% block c %}<h1>Create your account</h1>
 <form class="f" method="post">{{ csrf() }}<label>Full name<input name="name" required maxlength="60" autocomplete="name"></label>
@@ -424,33 +519,33 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
 <label>Password<input type="password" name="password" required autocomplete="current-password"></label><button class="go">Log in</button></form>
 <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
-<h1>{{ v.name }}</h1><p class="mut">{{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
 <form class="row" method="get"><label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button></form>
 <p><span class="chip open">Open</span> <span class="chip pending">Pending</span> <span class="chip booked">Booked</span> <span class="chip closed">Closed</span></p>
-{% if not courts %}<p class="box">No courts yet.</p>{% else %}<div class="scroll"><table class="grid"><tr><th>Time</th>{% for c in courts %}<th>{{ c.name }}<small>{{ c.sport }} &middot; {{ c.rate|peso }}/hr</small></th>{% endfor %}</tr>
+{% if not courts %}<p class="box">No courts yet.</p>{% else %}<div class="scroll"><table class="grid"><tr><th>Time</th>{% for c in courts %}<th>{{ ICON[c.sport] }} {{ c.name }}<small>{{ c.sport }} &middot; {{ c.rate|peso }}/hr</small></th>{% endfor %}</tr>
 {% for h in hours %}<tr><th>{{ hl(h) }}</th>{% for c in courts %}{% set s = grid[c.id][h] %}<td>
 {% if s.past %}<span class="chip past">Past</span>
 {% elif mine and s.status in ('open','closed') %}<form method="post" action="{{ url_for('toggle_slot', id=s.id) }}">{{ csrf() }}<button class="chip {{ s.status }}" title="Click to {{ 'close' if s.status=='open' else 'open' }}">{{ s.status|capitalize }}</button></form>
-{% elif s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open" style="border:0;cursor:pointer">Book</button></form>
-{% elif s.status=='open' %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
+{% elif s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open">Book</button></form>
+{% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
-<p class="mut">Deposit to reserve a slot: 50% of the hourly rate (non-refundable). A pending slot is held for 10 minutes.</p>{% endif %}
+<p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
 {% if mine %}<h2>Add a court</h2><form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>{% endif %}{% endblock %}"""
-T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}<h1>Amateur ligas</h1>
-{% for l in ligas %}<div class="box"><h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
-<p>Registration fee <b>{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p>
+T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}<h1>&#127942; Amateur ligas</h1><p class="mut">Register your team before the slots fill up.</p>
+<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
+<p>Registration fee <b class="price">{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p><div class="bar"><span style="width:{{ [100, (l.taken * 100 // l.max_teams)]|min }}%"></span></div>
 {% if l.taken>=l.max_teams %}<span class="chip closed">Liga is full</span>{% elif user and user.role=='captain' %}
 <form class="inl" method="post" action="{{ url_for('join_liga', id=l.id) }}">{{ csrf() }}<label>Team name<input name="team" required minlength="2" maxlength="40"></label><button class="go">Register team</button></form>
 {% elif not user %}<a class="btn dark" href="{{ url_for('login') }}">Log in as captain to register</a>{% endif %}</div>
-{% else %}<p class="mut">No upcoming ligas.</p>{% endfor %}{% endblock %}"""
+{% else %}<p class="mut">No upcoming ligas.</p>{% endfor %}</div>{% endblock %}"""
 T["pay.html"] = """{% extends "base.html" %}{% block t %}Pay deposit{% endblock %}{% block c %}<h1>Pay your deposit</h1>
 <div class="box"><p><b>{{ b.label }}</b><br><span class="mut">Reference {{ b.ref }}</span></p>
 <p>Deposit due now: <b style="font-size:1.4rem">{{ b.deposit|peso }}</b><br><small>Includes {{ FEE }}% PlayCourt service fee ({{ b.fee|peso }}). Non-refundable.</small></p>
 {% if b.status=='pending' %}<p class="mut">Your slot is held for {{ hold }} minutes.</p>
 <p><b>GCash (Sandbox)</b>: no real money is charged. Choose a test outcome:</p>
-<form method="post" class="row">{{ csrf() }}<button class="btn dark" name="action" value="pay">Pay with GCash (test)</button><button class="btn warn" name="action" value="fail">Simulate failed payment</button></form>
+<form method="post" class="row">{{ csrf() }}<button class="btn dark" name="action" value="pay">Pay with GCash (test)</button><button class="btn warn" name="action" value="fail">Simulate failed payment</button><button class="btn ghost" name="action" value="cancel">Cancel reservation</button></form>
 {% else %}<p>Status: <span class="chip {{ b.status }}">{{ b.status|capitalize }}</span></p>{% endif %}</div>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
 <h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
@@ -482,7 +577,7 @@ app.jinja_loader = DictLoader(T)
 
 # ---------------------------------------------------------------- bootstrap
 def init(demo=False):
-    c = sqlite3.connect(DB); c.executescript(SCHEMA)
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
         pw = os.environ.get("PLAYCOURT_ADMIN_PASSWORD") or secrets.token_urlsafe(9)
         c.execute("INSERT INTO users(name,email,pw,role) VALUES('Administrator','admin@playcourt.ph',?,'admin')", (generate_password_hash(pw),))
@@ -494,10 +589,10 @@ def init(demo=False):
         vid = c.execute("INSERT INTO venues(owner_id,name,address,open_h,close_h) VALUES(?,?,?,?,?)", (oid, "Tagum Hoops Center", "Apokon Road, Tagum City", 8, 22)).lastrowid
         c.executemany("INSERT INTO courts(venue_id,name,sport,rate) VALUES(?,?,?,?)", [(vid, "Court A", "Basketball", 60000), (vid, "Court B", "Pickleball", 40000)])
         c.execute("INSERT INTO ligas(owner_id,venue_id,name,sport,starts,fee,max_teams) VALUES(?,?,?,?,?,?,?)",
-                  (oid, vid, "Tagum Summer Liga", "Basketball", (date.today() + timedelta(days=21)).isoformat(), 150000, 8))
+                  (oid, vid, "Tagum Summer Liga", "Basketball", (today() + timedelta(days=21)).isoformat(), 150000, 8))
         print("  Demo logins (password demo1234): owner@demo.ph, captain@demo.ph\n")
     c.commit(); c.close()
 
 init(demo="--demo" in sys.argv)
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
