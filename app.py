@@ -507,6 +507,9 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .roles{border:0;padding:0;margin:0;display:grid;grid-template-columns:1fr 1fr;gap:.6rem}.roles legend{font-weight:700;font-size:.88rem;color:#cdd8f0;margin-bottom:.3rem}
 .role{display:block;cursor:pointer}.role input{position:absolute;opacity:0;pointer-events:none}
 .role span{display:grid;gap:.15rem;height:100%;padding:.8rem;border-radius:14px;border:1px solid #ffffff2e;background:#0a1020;font-size:1.5rem;transition:border-color .2s,box-shadow .2s,transform .2s}
+.fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:#cdd8f0}footer p{margin:0}
+.fsm{font-size:.75rem;opacity:.7;margin-top:.3rem!important}
+.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
 .terms{margin:0;font-size:.8rem;color:var(--mut)}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
 .role b{font-size:.95rem}.role small{font-size:.78rem;font-weight:500}.role:hover span{transform:translateY(-2px)}
 .role input:checked+span{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime),0 10px 26px -12px #c6ff3d99;background:#c6ff3d10}.role input:focus-visible+span{outline:2px solid var(--lime);outline-offset:2px}
@@ -524,8 +527,15 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
 {% else %}<a href="{{ url_for('login') }}">Log in</a><a class="btn" href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
 <main>{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
-<footer>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</footer></body></html>"""
-T["err.html"] = """{% extends "base.html" %}{% block c %}<h1>{{ code }} &middot; {{ name }}</h1><p class="mut">{{ msg }}</p><a class="btn" href="{{ url_for('home') }}">Back home</a>{% endblock %}"""
+<footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
+<a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
+<p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
+<p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer></body></html>"""
+T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
+<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
+<p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
+{% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
 T["home.html"] = """{% extends "base.html" %}{% block c %}
 <section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
 <h1>Book the court.<br><em>Own the game.</em></h1>
