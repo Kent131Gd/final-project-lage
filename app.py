@@ -496,7 +496,7 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
 <h1>Book the court.<br><em>Own the game.</em></h1>
 <p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
-<div class="cta">{% if user %}<a class="btn big pulse" href="{{ url_for('dash') }}">Open my dashboard</a>{% else %}<a class="btn big pulse" href="{{ url_for('register') }}">Get started free</a>{% endif %}<a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
+<div class="cta">{% if user and user.role=='captain' %}<a class="btn big pulse" href="#venues">Book a court now</a>{% elif user %}<a class="btn big pulse" href="{{ url_for('dash') }}">Open my dashboard</a>{% else %}<a class="btn big pulse" href="{{ url_for('register') }}">Get started free</a>{% endif %}<a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
 <ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
 <div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
 <div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
@@ -557,7 +557,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% else %}<tr><td colspan="9" class="mut">Nothing here yet.</td></tr>{% endfor %}</table></div>{% endmacro %}
 {% macro incm(rows) %}<div class="scroll"><table><tr><th>Venue</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owner</th></tr>
 {% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>{% else %}<tr><td colspan="5" class="mut">No venues.</td></tr>{% endfor %}</table></div>{% endmacro %}
-{% if user.role=='captain' %}<p><a class="btn dark" href="{{ url_for('home') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p><h2>Booking history</h2>{{ bk(bks, none) }}
+{% if user.role=='captain' %}<p><a class="btn dark" href="{{ url_for('home', _anchor='venues') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p><h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
 <h2>Income</h2>{{ incm(inc) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
 <h2>Add venue</h2><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
