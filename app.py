@@ -5,24 +5,34 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import os, re, secrets, sqlite3, sys
+import math, os, re, secrets, sqlite3, sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
-from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort
+from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort, send_file
 from jinja2 import DictLoader
 from markupsafe import Markup
 from werkzeug.security import generate_password_hash, check_password_hash
+import qrcode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("PLAYCOURT_DB", os.path.join(HERE, "playcourt.db"))
 def _pct():
     try: p = float(os.environ.get("PLAYCOURT_FEE_PCT", "4"))
-    except ValueError: p = 4.0
-    return 4.0 if p != p else min(5.0, max(3.0, p))
+    except (TypeError, ValueError): p = 4.0
+    return min(5.0, max(3.0, p)) if math.isfinite(p) else 4.0
+
+def _timezone():
+    """Read a safe UTC offset; fall back to Philippines time on bad config."""
+    try: hours = float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))
+    except (TypeError, ValueError): hours = 8.0
+    if not math.isfinite(hours) or not -12 <= hours <= 14:
+        hours = 8.0
+    return timezone(timedelta(hours=hours))
+
 FEE_PCT = _pct()  # platform fee, 3-5%
-TZ = timezone(timedelta(hours=float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))))  # server clock may be UTC; venues are in PH time
+TZ = _timezone()  # default is Philippines time
 MAX_HOLDS = 3      # unpaid reservations one captain may hold at once (stops slot hoarding)
 DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
 HOLD_MIN = 10      # minutes a pending slot stays locked
@@ -78,7 +88,7 @@ def cents(x):
     try: d = Decimal(x)
     except InvalidOperation: return None
     if not d.is_finite(): return None
-    c = int((d * 100).to_integral_value())
+    c = int((d * 100).to_integral_value(rounding=ROUND_HALF_UP))
     return c if 100 <= c <= 10_000_000 else None   # P1 - P100,000
 def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= local_now()
 def split_fee(dep):
@@ -174,7 +184,7 @@ def _pre():
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
-                      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"})
+                      "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"})
     if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
     return r
 @app.context_processor
@@ -410,6 +420,33 @@ def join_liga(id):
                   (ref, g.user["id"], l["owner_id"], l["venue_id"], "liga", id, team, "Liga: %s, team %s" % (l["name"], team), l["fee"], fee, now()))
     return redirect(url_for("pay", ref=ref))
 
+@app.get("/pay-qr/<ref>.png")
+@need("captain")
+def pay_qr(ref):
+    b = one("SELECT * FROM bookings WHERE ref=? AND user_id=?", ref, g.user["id"]) or abort(404)
+    if b["status"] != "pending": abort(404)
+    # The QR opens PlayCourt's clearly labelled demo checkout; it is not a GCash payment QR.
+    target = url_for("demo_gcash", ref=ref, _external=True)
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=9, border=3)
+    qr.add_data(target); qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    output = io.BytesIO(); image.save(output, format="PNG"); output.seek(0)
+    return send_file(output, mimetype="image/png", max_age=0)
+
+@app.route("/demo-gcash/<ref>", methods=["GET", "POST"])
+def demo_gcash(ref):
+    b = one("SELECT * FROM bookings WHERE ref=?", ref) or abort(404)
+    if request.method == "POST":
+        if request.form.get("action") != "simulate": abort(400)
+        if b["status"] != "pending":
+            flash("This demo payment is no longer pending.", "err")
+        elif settle(b, True):
+            flash("DEMO payment simulated. Booking confirmed; no money was transferred.", "ok")
+        else:
+            flash("This reservation is no longer pending.", "err")
+        return redirect(url_for("demo_gcash", ref=ref))
+    return render_template("demo_gcash.html", b=b, hold=HOLD_MIN)
+
 @app.route("/pay/<ref>", methods=["GET", "POST"])
 @need("captain")
 def pay(ref):
@@ -566,8 +603,15 @@ T["pay.html"] = """{% extends "base.html" %}{% block t %}Pay deposit{% endblock 
 <div class="box"><p><b>{{ b.label }}</b><br><span class="mut">Reference {{ b.ref }}</span></p>
 <p>Deposit due now: <b style="font-size:1.4rem">{{ b.deposit|peso }}</b><br><small>Includes {{ FEE }}% PlayCourt service fee ({{ b.fee|peso }}). Non-refundable.</small></p>
 {% if b.status=='pending' %}<p class="mut">Your slot is held for {{ hold }} minutes.</p>
-<p><b>GCash (Sandbox)</b>: no real money is charged. Choose a test outcome:</p>
-<form method="post" class="row">{{ csrf() }}<button class="btn dark" name="action" value="pay">Pay with GCash (test)</button><button class="btn warn" name="action" value="fail">Simulate failed payment</button><button class="btn ghost" name="action" value="cancel">Cancel reservation</button></form>
+<div style="max-width:300px;margin:1rem auto;text-align:center"><img src="{{ url_for('pay_qr', ref=b.ref) }}" alt="PlayCourt demo payment QR code" style="width:100%;height:auto;background:white;padding:12px;border-radius:12px"><b>Scan to open demo checkout</b></div>
+<p style="text-align:center;color:#b45309"><b>DEMO ONLY — NOT A REAL GCASH QR</b><br>No money will be transferred.</p>
+<form method="post" class="row">{{ csrf() }}<button class="btn ghost" name="action" value="cancel">Cancel reservation</button></form>
+{% else %}<p>Status: <span class="chip {{ b.status }}">{{ b.status|capitalize }}</span></p>{% endif %}</div>{% endblock %}"""
+T["demo_gcash.html"] = """{% extends "base.html" %}{% block t %}GCash demo checkout{% endblock %}{% block c %}<h1>GCash-style demo checkout</h1>
+<div class="box" style="max-width:520px;margin:auto;text-align:center"><p style="font-size:1.2rem;color:#0877d1"><b>GCash</b> <small style="color:#b45309">DEMO</small></p>
+<p>{{ b.label }}</p><p>PlayCourt reference: <b>{{ b.ref }}</b></p><p>Amount to simulate</p><b style="font-size:2rem">{{ b.deposit|peso }}</b>
+<p style="color:#b45309"><b>DEMO ONLY</b><br>This is not connected to GCash. Do not enter a GCash MPIN. No real payment is made.</p>
+{% if b.status=='pending' %}<form method="post">{{ csrf() }}<button class="go" name="action" value="simulate">Simulate successful payment</button></form>
 {% else %}<p>Status: <span class="chip {{ b.status }}">{{ b.status|capitalize }}</span></p>{% endif %}</div>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
 <h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
