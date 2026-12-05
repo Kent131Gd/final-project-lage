@@ -270,6 +270,10 @@ def dash():
     u = g.user; notes = q("SELECT * FROM notes WHERE user_id=? ORDER BY id DESC LIMIT 8", u["id"]); x = {"month": get_month()}
     if u["role"] == "captain":
         x["bks"] = q("SELECT * FROM bookings WHERE user_id=? ORDER BY id DESC", u["id"])
+        t = today().isoformat()
+        x["next"] = q("SELECT b.ref, s.day, s.hour, c.name cname, c.sport, v.name vname, v.address FROM bookings b JOIN slots s ON s.id=b.slot_id "
+                      "JOIN courts c ON c.id=s.court_id JOIN venues v ON v.id=b.venue_id WHERE b.user_id=? AND b.status='paid' "
+                      "AND (s.day>? OR (s.day=? AND s.hour>=?)) ORDER BY s.day, s.hour LIMIT 3", u["id"], t, t, local_now().hour)
     elif u["role"] == "owner":
         x["venues"] = q("SELECT * FROM venues WHERE owner_id=? ORDER BY name", u["id"])
         x["ligas"] = q("SELECT l.*, v.name vname, (SELECT COUNT(*) FROM bookings b WHERE b.liga_id=l.id AND b.status IN('pending','paid')) taken "
@@ -291,6 +295,9 @@ def get_day():
     try: d = datetime.strptime(request.args.get("day", ""), "%Y-%m-%d").date()
     except ValueError: d = lo
     return min(max(d, lo), hi), lo, hi
+def nav_days(d, lo, hi):
+    """Previous / next day links for the calendars (None at the ends of the 30-day window)."""
+    return dict(prev=(d - timedelta(days=1)).isoformat() if d > lo else None, next=(d + timedelta(days=1)).isoformat() if d < hi else None)
 
 @app.get("/venue/<int:id>")
 def venue(id):
@@ -302,7 +309,7 @@ def venue(id):
         grid[s["court_id"]][s["hour"]] = dict(s, past=past(day, s["hour"]))
     mine = bool(g.user and g.user["id"] == v["owner_id"])
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts,
-                           grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine)
+                           grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
 
 @app.get("/play")
 def play():
@@ -693,7 +700,9 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
 </div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
 <div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
-<form class="row" method="get"><label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button></form>
+<form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
+<label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
+{% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
 <ul class="legend">
   <li><span class="chip open">Open</span> free to book</li>
   <li><span class="chip pending">Pending</span> someone is paying</li>
@@ -821,6 +830,9 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   <div class="box stat"><small>Waiting for payment</small><b>{{ pend|length }}</b></div>
   <div class="box stat"><small>Deposits paid</small><b>{{ paid|sum(attribute='deposit')|peso }}</b></div>
 </div>
+{% if next %}<h2>My upcoming games</h2><div class="cards">{% for n in next %}
+<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">&#128197; {{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
+<h3>{{ ICON[n.sport] }} {{ n.vname }}</h3><p class="mut">{{ n.cname }} &middot; {{ n.address }}</p><small>Ref {{ n.ref }}</small></a>{% endfor %}</div>{% endif %}
 {% if pend %}<p class="fl warnfl">&#9203; You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
   Pay within {{ HOLD }} minutes or the slot goes back on the calendar. <a href="{{ url_for('pay', ref=pend[0].ref) }}">Pay now &rarr;</a></p>{% endif %}
 <p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>

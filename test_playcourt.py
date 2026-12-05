@@ -58,6 +58,8 @@ class T(unittest.TestCase):
         r = self.post(self.cap2, "/pay/" + ref2, action="pay").get_data(as_text=True)
         self.assertIn("Booking confirmed", r); self.assertIn("You're booked!", r); self.assertIn(ref2, r)
         self.assertEqual(self.cap.get("/booked/" + ref2).status_code, 404)  # other captains cannot see it
+        self.assertIn("My upcoming games", self.cap2.get("/dashboard").get_data(as_text=True))
+        self.assertIn("Next day", self.cap2.get("/venue/1").get_data(as_text=True))
         self.assertEqual(db.execute("select status from slots where id=?", (slot,)).fetchone()[0], "booked")
         b = db.execute("select * from bookings where ref=?", (ref2,)).fetchone(); self.assertEqual((b["deposit"], b["fee"]), (30000, 1200))
         self.assertIn("Confirmed", self.cap2.get("/dashboard").get_data(as_text=True)); self.assertIn("New booking", self.owner.get("/dashboard").get_data(as_text=True))
