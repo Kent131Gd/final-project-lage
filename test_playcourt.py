@@ -122,4 +122,9 @@ class T(unittest.TestCase):
         # cancelling frees the slot
         ref = db.execute("select ref from bookings where status='pending' and user_id=(select id from users where email='c3@x.ph') limit 1").fetchone()[0]
         self.assertIn("cancelled", self.post(c2, "/pay/" + ref, action="cancel").get_data(as_text=True))
+        # guided booking: sport picker -> day/time list
+        r = c2.get("/play").get_data(as_text=True); self.assertIn("What do you want to play", r); self.assertIn("Basketball", r)
+        r = c2.get("/play/Basketball?day=" + tomorrow).get_data(as_text=True); self.assertIn("Court 1", r); self.assertIn("Hoops", r)
+        self.assertEqual(c2.get("/play/Golf").status_code, 404)
+        self.assertIn("Log in", A.app.test_client().get("/play/Basketball?day=" + tomorrow).get_data(as_text=True))
 if __name__ == "__main__": unittest.main(verbosity=2)
