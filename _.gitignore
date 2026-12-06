@@ -1,0 +1,6 @@
+.secret
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.stl

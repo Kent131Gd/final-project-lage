@@ -85,6 +85,13 @@ def split_fee(dep):
     fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
 
 app = Flask(__name__)
+MODEL_REL = "models/tickleballs.glb"        # lives in static/models/ so Flask serves it at /static/models/tickleballs.glb
+def model_path(): return os.path.join(app.static_folder, MODEL_REL)
+def csp(nonce, three_d=False):
+    """Strict policy everywhere. Only /showcase may also load <model-viewer> from Google's CDN and fetch the GLB model."""
+    if not three_d: return "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; form-action 'self'; base-uri 'none'" % nonce
+    return ("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s' https://ajax.googleapis.com; img-src 'self' data: blob:; "
+            "connect-src 'self' data: blob:; worker-src blob:; form-action 'self'; base-uri 'none'" % nonce)
 def _secret():
     if os.environ.get("SECRET_KEY"): return os.environ["SECRET_KEY"]
     p = os.path.join(HERE, ".secret")
@@ -95,7 +102,8 @@ def _secret():
     with open(p) as f: return f.read().strip()
 app.config.update(SECRET_KEY=_secret(), SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True,
                   SESSION_COOKIE_SECURE=os.environ.get("PLAYCOURT_HTTPS") == "1",
-                  PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=64 * 1024)
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=64 * 1024,
+                  SEND_FILE_MAX_AGE_DEFAULT=timedelta(days=30))
 
 def db():
     if "db" not in g:
@@ -163,6 +171,7 @@ def safe_next(n):
     return n if ok else url_for("dash")
 @app.before_request
 def _pre():
+    if request.endpoint == "static": g.user = None; return   # model/static downloads need no session or database
     session.setdefault("t", secrets.token_hex(16))
     g.user = None
     g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
@@ -175,12 +184,12 @@ def _pre():
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
-                      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; form-action 'self'; base-uri 'none'" % g.get("nonce", "")})
+                      "Content-Security-Policy": csp(g.get("nonce", ""), request.endpoint == "showcase")})
     if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
     return r
 @app.context_processor
 def _ctx():
-    return dict(user=g.get("user"), nonce=g.get("nonce", ""), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
+    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
                 peso=peso, hl=hl, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
@@ -317,6 +326,13 @@ def venue(id):
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts,
                            grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
 
+@app.get("/showcase")
+def showcase():
+    """3D pickleball court tour (the GLB model viewed with Google's <model-viewer>)."""
+    p = model_path(); ok = os.path.isfile(p)
+    return render_template("showcase.html", model=url_for("static", filename=MODEL_REL, v=int(os.path.getmtime(p))) if ok else None,
+                           size=round(os.path.getsize(p) / 1e6) if ok else 0)
+
 @app.get("/play")
 def play():
     """Step 1 of booking: choose a type of court."""
@@ -347,7 +363,7 @@ def add_venue():
     f = request.form; name, addr = f.get("name", "").strip(), f.get("address", "").strip()
     o, c = toint(f.get("open_h")), toint(f.get("close_h"))
     if not (2 <= len(name) <= 80 and 3 <= len(addr) <= 160): flash("Enter a venue name and address.", "err")
-    elif o is None or c is None or not (1 <= o <= 24 and 0 <= 24): flash("Opening hour must be before closing hour (1-24).", "err")
+    elif o is None or c is None or not (0 <= o < c <= 24): flash("Opening hour must be before closing hour (0-24).", "err")
     else:
         ex("INSERT INTO venues(owner_id,name,address,open_h,close_h) VALUES(?,?,?,?,?)", g.user["id"], name, addr, o, c)
         flash("Venue added. Now add its courts.", "ok")
@@ -574,7 +590,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .faq{display:grid;gap:.6rem}.faq details{background:#ffffff0a;border:1px solid var(--line);border-radius:14px;padding:.2rem 1rem;transition:border-color .2s}
 .faq details[open]{border-color:#c6ff3d66}.faq summary{cursor:pointer;font-weight:700;padding:.7rem 0;list-style:none}
 .faq summary::-webkit-details-marker{display:none}.faq summary:after{content:"+";float:right;color:var(--lime);font-weight:900}
-.faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
+.faq details[open] summary:after{content:"\u2013"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
 .tip{border-left:3px solid var(--lime);font-size:.92rem}
 .teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
@@ -601,6 +617,8 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .pw{position:relative;display:block}.pw input{width:100%;padding-right:4.5rem}
 .pwb{position:absolute;right:.5rem;top:50%;transform:translateY(-50%);background:none;border:0;color:var(--cy);font:inherit;font-size:.85rem;font-weight:700;cursor:pointer;padding:.2rem .4rem}
 .pwb:hover{color:var(--lime)}
+.stage{border-radius:22px;overflow:hidden;border:1px solid #ffffff26;background:radial-gradient(circle at 50% 25%,#1b2a52,#070b14 70%);box-shadow:0 30px 70px -30px #8b5cf6aa}
+.stage model-viewer{display:block;width:100%;height:min(72vh,720px);--progress-bar-color:#c6ff3d;--progress-bar-height:5px}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
@@ -608,7 +626,7 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
 <a class="skip" href="#main">Skip to content</a>
 <header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
-<a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>
+<a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>{% if HAS3D %}<a href="{{ url_for('showcase') }}">3D Tour</a>{% endif %}
 {% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
 <form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
 {% else %}<a href="{{ url_for('login') }}">Log in</a><a class="btn" href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
@@ -638,6 +656,7 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
 <div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
 <div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
+{% if HAS3D %}<a class="card" href="{{ url_for('showcase') }}" style="display:block;margin-top:1.2rem"><h3>&#127955; Explore a pickleball court in 3D</h3><p class="mut" style="margin:.3rem 0 0">Spin around a full 3D court before you book. &rarr;</p></a>{% endif %}
 <h2 id="venues">Find a venue</h2>
 <div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
 <form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
@@ -860,7 +879,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% elif user.role=='owner' %}
 <h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
 <div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
-<label>Opens (1-24)<input type="number" name="open_h" min="1" max="24" value="8" required></label><label>Closes (0-24)<input type="number" name="close_h" min="0" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
+<label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
@@ -899,6 +918,14 @@ T["play_sport.html"] = """{% extends "base.html" %}{% block t %}Book {{ sport }}
 {% else %}<p class="box mut">No {{ sport }} courts have been added yet. Venue owners can add them from their dashboard.</p>{% endfor %}
 <p class="mut">Green = open, yellow = someone is paying, grey = booked. A {{ DEPOSIT }}% non-refundable deposit confirms your slot, held for {{ HOLD }} minutes while you pay.</p>
 <p><a href="{{ url_for('play') }}">&larr; Choose a different sport</a></p>{% endblock %}"""
+T["showcase.html"] = """{% extends "base.html" %}{% block t %}3D court tour{% endblock %}{% block c %}
+<div class="vhead sp-Pickleball"><span class="big">&#127955;</span><h1>3D court tour</h1><p>Drag to rotate &middot; scroll or pinch to zoom &middot; right-click or two fingers to pan</p></div>
+{% if model %}<div class="stage"><model-viewer src="{{ model }}" alt="3D model of a pickleball court" camera-controls auto-rotate auto-rotate-delay="1500" touch-action="pan-y" environment-image="neutral" exposure="0.8" shadow-intensity="1" loading="eager">
+<noscript><p style="padding:2rem">Turn on JavaScript to view the 3D court.</p></noscript></model-viewer></div>
+<p class="mut">This detailed scene is about {{ size }} MB and loads once, so Wi-Fi is best. It needs a browser with WebGL.</p>
+<div class="cta"><a class="btn big" href="{{ url_for('play_sport', sport='Pickleball') }}">Book a pickleball court</a><a class="btn ghost big" href="{{ url_for('home') }}">Back to venues</a></div>
+<script type="module" nonce="{{ nonce }}" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.5.0/model-viewer.min.js"></script>
+{% else %}<p class="box mut">The 3D model is not installed. Put <b>tickleballs.glb</b> in <b>static/models/</b> and redeploy.</p>{% endif %}{% endblock %}"""
 app.jinja_loader = DictLoader(T)
 
 # ---------------------------------------------------------------- bootstrap

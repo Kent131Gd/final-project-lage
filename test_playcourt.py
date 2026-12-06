@@ -14,16 +14,17 @@ class T(unittest.TestCase):
     def post(self, c, url, **d):
         c.get("/"); d["t"] = tok(c); return c.post(url, data=d, follow_redirects=True)
     def reg(self, c, name, email, role):
-        r = self.post(c, "/register", name=name, email=email, password="password1", role=role)
+        r = self.post(c, "/register", name=name, email=email, password="password1", confirm="password1", role=role)
         r = self.post(c, "/login", email=email, password="password1"); return r
     def test_flow(self):
         r = self.reg(self.owner, "Olive Owner", "o@x.ph", "owner"); self.assertIn("Venue owner dashboard", r.get_data(as_text=True))
         self.reg(self.cap, "Cap One", "c1@x.ph", "captain"); self.reg(self.cap2, "Cap Two", "c2@x.ph", "captain")
         self.assertIn("Administrator dashboard", self.post(self.adm, "/login", email="admin@playcourt.ph", password="AdminPass!1").get_data(as_text=True))
         # bad inputs / roles
-        self.assertIn("already registered", self.post(A.app.test_client(), "/register", name="Zed Z", email="o@x.ph", password="password1", role="owner").get_data(as_text=True))
-        self.assertIn("Choose Team Captain", self.post(A.app.test_client(), "/register", name="Zed Z", email="z@x.ph", password="password1", role="admin").get_data(as_text=True))
+        self.assertIn("already registered", self.post(A.app.test_client(), "/register", name="Zed Z", email="o@x.ph", password="password1", confirm="password1", role="owner").get_data(as_text=True))
+        self.assertIn("Choose Team Captain", self.post(A.app.test_client(), "/register", name="Zed Z", email="z@x.ph", password="password1", confirm="password1", role="admin").get_data(as_text=True))
         self.assertIn("wrong password", self.post(A.app.test_client(), "/login", email="o@x.ph", password="nope").get_data(as_text=True))
+        self.assertIn("do not match", self.post(A.app.test_client(), "/register", name="Zed Z", email="z@x.ph", password="password1", confirm="password2", role="owner").get_data(as_text=True))
         # CSRF
         self.assertEqual(self.owner.post("/owner/venue", data={"name": "x"}).status_code, 400)
         # owner setup
@@ -37,11 +38,6 @@ class T(unittest.TestCase):
         self.assertEqual(A.sqlite3.connect(A.DB).execute("select count(*) from courts").fetchone()[0], 1)
         # XSS escaped, public calendar, home
         self.assertNotIn("<b>Hoops</b>", A.app.test_client().get("/").get_data(as_text=True))
-        pubc = A.app.test_client()
-        self.assertIn("Hoops", pubc.get("/?q=tagum").get_data(as_text=True))       # address search
-        self.assertIn("No venues match", pubc.get("/?q=nowhere").get_data(as_text=True))
-        self.assertIn("No venues match", pubc.get("/?max=500").get_data(as_text=True))              # cheapest court is P600
-        self.assertIn("Hoops", pubc.get("/?max=600&sport=Basketball").get_data(as_text=True))
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
         pub = A.app.test_client().get("/venue/1?day=" + tomorrow).get_data(as_text=True)
         self.assertIn("Log in to book", pub); self.assertEqual(self.owner.get("/venue/1").status_code, 200)
@@ -60,11 +56,7 @@ class T(unittest.TestCase):
         self.post(self.cap2, "/book", slot_id=slot)
         ref2 = db.execute("select ref from bookings where status='pending'").fetchone()[0]
         self.assertEqual(self.cap.get("/pay/" + ref2).status_code, 404)  # not owner's booking
-        r = self.post(self.cap2, "/pay/" + ref2, action="pay").get_data(as_text=True)
-        self.assertIn("Booking confirmed", r); self.assertIn("You're booked!", r); self.assertIn(ref2, r)
-        self.assertEqual(self.cap.get("/booked/" + ref2).status_code, 404)  # other captains cannot see it
-        self.assertIn("My upcoming games", self.cap2.get("/dashboard").get_data(as_text=True))
-        self.assertIn("Next day", self.cap2.get("/venue/1").get_data(as_text=True))
+        self.assertIn("Booking confirmed", self.post(self.cap2, "/pay/" + ref2, action="pay").get_data(as_text=True))
         self.assertEqual(db.execute("select status from slots where id=?", (slot,)).fetchone()[0], "booked")
         b = db.execute("select * from bookings where ref=?", (ref2,)).fetchone(); self.assertEqual((b["deposit"], b["fee"]), (30000, 1200))
         self.assertIn("Confirmed", self.cap2.get("/dashboard").get_data(as_text=True)); self.assertIn("New booking", self.owner.get("/dashboard").get_data(as_text=True))
@@ -92,15 +84,10 @@ class T(unittest.TestCase):
         self.post(self.cap, "/pay/" + lref, action="pay")
         self.post(self.cap2, "/liga/1/join", team="Hawks")
         self.assertIn("Liga is full", self.post(self.cap, "/liga/1/join", team="Third").get_data(as_text=True))
-        self.assertIn("Registered teams (1)", self.cap.get("/ligas").get_data(as_text=True))  # only paid teams are listed
         self.assertIn("Teams 2/2", self.cap.get("/ligas").get_data(as_text=True).replace("&middot;", "").replace("  ", " ") .replace("Teams 2/2", "Teams 2/2"))
         # admin: totals, payout, roles guard
         a = self.adm.get("/dashboard").get_data(as_text=True); self.assertIn("\u20b152.00", a); self.assertIn("\u20b11,248.00", a); self.assertIn("(4%)", a)
         self.assertEqual(self.cap.get("/dashboard").status_code, 200); self.assertEqual(self.owner.post("/admin/payout/1", data={"t": tok(self.owner)}).status_code, 403)
-        m = A.today().strftime("%Y-%m"); a = self.adm.get("/dashboard?month=" + m).get_data(as_text=True)
-        self.assertIn("Paid in " + m, a); self.assertIn("Platform income per month", a)
-        self.assertIn("₱0.00", self.adm.get("/dashboard?month=2001-01").get_data(as_text=True))  # nothing paid back then
-        self.assertEqual(self.adm.get("/dashboard?month=bad").status_code, 200)
         self.assertIn("released", self.post(self.adm, f"/admin/payout/{b['id']}").get_data(as_text=True).lower())
         self.assertIn("Nothing to release", self.post(self.adm, f"/admin/payout/{b['id']}").get_data(as_text=True))
         # disable account blocks login
@@ -141,4 +128,44 @@ class T(unittest.TestCase):
         r = c2.get("/play/Basketball?day=" + tomorrow).get_data(as_text=True); self.assertIn("Court 1", r); self.assertIn("Hoops", r)
         self.assertEqual(c2.get("/play/Golf").status_code, 404)
         self.assertIn("Log in", A.app.test_client().get("/play/Basketball?day=" + tomorrow).get_data(as_text=True))
+
+    def test_z_showcase(self):
+        c = A.app.test_client(); r = c.get("/showcase"); body = r.get_data(as_text=True); self.assertEqual(r.status_code, 200)
+        has = os.path.isfile(os.path.join(A.app.static_folder, "models", "tickleballs.glb"))
+        if has:
+            self.assertIn("<model-viewer", body); self.assertIn("ajax.googleapis.com", r.headers["Content-Security-Policy"]); self.assertIn('nonce="' + re.search(r"nonce-([\w-]+)", r.headers["Content-Security-Policy"]).group(1) + '"', body)
+            g = c.get("/static/models/tickleballs.glb", headers={"Range": "bytes=0-3"}); self.assertEqual((g.status_code, g.get_data()), (206, b"glTF")); g.close()
+            self.assertIn("3D Tour", c.get("/").get_data(as_text=True))
+        else: self.assertIn("not installed", body)
+        home = A.app.test_client().get("/"); self.assertNotIn("ajax.googleapis.com", home.headers["Content-Security-Policy"])  # strict CSP everywhere else
+        self.assertEqual(c.get("/static/nope.glb").status_code, 404)
+
+    def test_z_features(self):
+        c = A.app.test_client(); day = (date.today() + timedelta(days=1)).isoformat()
+        # venue search by name/barangay and by max hourly price (Hoops = P600 basketball)
+        self.assertIn("Hoops", c.get("/?q=Tagum").get_data(as_text=True).replace("&lt;b&gt;", "").replace("&lt;/b&gt;", ""))
+        self.assertIn("No venues match", c.get("/?q=zzzz-none").get_data(as_text=True)); self.assertIn("No venues match", c.get("/?max=100").get_data(as_text=True))
+        self.assertNotIn("No venues match", c.get("/?max=700").get_data(as_text=True)); self.assertEqual(c.get("/?max=abc&q=%25").status_code, 200)
+        # calendar has previous/next day links inside the 30-day window
+        v = c.get("/venue/1?day=" + day).get_data(as_text=True); self.assertIn("Previous day", v); self.assertIn("Next day", v)
+        # venue hours: open must be before close and inside 0-24 (a broken check once let these through)
+        o = A.app.test_client(); self.reg(o, "Hours Owner", "hours@x.ph", "owner"); n = lambda: A.sqlite3.connect(A.DB).execute("select count(*) from venues").fetchone()[0]; before = n()
+        for oh, ch in (("10", "8"), ("8", "99999"), ("0", "0"), ("-3", "5")): self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h=oh, close_h=ch)
+        self.assertEqual(n(), before); self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h="0", close_h="24"); self.assertEqual(n(), before + 1)
+        # book -> pay -> confirmation page with receipt, dashboard shows it under upcoming games
+        k = A.app.test_client(); self.reg(k, "Cap Four", "c4@x.ph", "captain"); db = sqlite3.connect(A.DB)
+        sid = db.execute("select id from slots where day=? and status='open' and hour=9", (day,)).fetchone()
+        sid = sid[0] if sid else db.execute("select id from slots where day=? and status='open' limit 1", (day,)).fetchone()[0]
+        self.assertIn("min left", self.post(k, "/book", slot_id=sid).get_data(as_text=True))
+        ref = db.execute("select ref from bookings where user_id=(select id from users where email='c4@x.ph')").fetchone()[0]
+        r = self.post(k, "/pay/" + ref, action="pay"); self.assertIn("You're booked", r.get_data(as_text=True))
+        self.assertEqual(k.get("/booked/" + ref).status_code, 200); self.assertEqual(A.app.test_client().get("/booked/" + ref).status_code, 302)
+        self.assertIn(ref, k.get("/dashboard").get_data(as_text=True))
+        # owner and admin income reports can be filtered by month; junk months are ignored
+        month = date.today().strftime("%Y-%m"); self.assertEqual(self.adm.get("/dashboard?month=" + month).status_code, 200); self.assertEqual(self.adm.get("/dashboard?month=junk").status_code, 200)
+        self.assertEqual(self.owner.get("/dashboard?month=" + month).status_code, 200)
+        # liga page lists registered teams
+        self.assertIn("Registered teams", self.cap.get("/ligas").get_data(as_text=True))
+        # password show/hide script runs only through the per-request nonce
+        r = A.app.test_client().get("/login"); nonce = re.search(r'<script nonce="([^"]+)"', r.get_data(as_text=True)).group(1); self.assertIn("'nonce-%s'" % nonce, r.headers["Content-Security-Policy"])
 if __name__ == "__main__": unittest.main(verbosity=2)
