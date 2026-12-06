@@ -165,6 +165,7 @@ def safe_next(n):
 def _pre():
     session.setdefault("t", secrets.token_hex(16))
     g.user = None
+    g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
     if session.get("uid"):
         u = one("SELECT * FROM users WHERE id=? AND active=1", session["uid"])
         if u: g.user = u
@@ -174,12 +175,12 @@ def _pre():
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
-                      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"})
+                      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; form-action 'self'; base-uri 'none'" % g.get("nonce", "")})
     if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
     return r
 @app.context_processor
 def _ctx():
-    return dict(user=g.get("user"), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
+    return dict(user=g.get("user"), nonce=g.get("nonce", ""), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
                 peso=peso, hl=hl, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
@@ -220,10 +221,11 @@ def home():
 def register():
     if request.method == "POST":
         f = request.form; name = f.get("name", "").strip(); email = f.get("email", "").strip().lower()
-        pw = f.get("password", ""); role = f.get("role")
+        pw = f.get("password", ""); confirm = f.get("confirm", ""); role = f.get("role")
         err = ("Enter your full name (2-60 characters)." if not 2 <= len(name) <= 60 else
                "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
                "Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
+               "Passwords do not match." if pw != confirm else
                "Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None)
         if not err:
             try:
@@ -572,7 +574,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .faq{display:grid;gap:.6rem}.faq details{background:#ffffff0a;border:1px solid var(--line);border-radius:14px;padding:.2rem 1rem;transition:border-color .2s}
 .faq details[open]{border-color:#c6ff3d66}.faq summary{cursor:pointer;font-weight:700;padding:.7rem 0;list-style:none}
 .faq summary::-webkit-details-marker{display:none}.faq summary:after{content:"+";float:right;color:var(--lime);font-weight:900}
-.faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
+.faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
 .tip{border-left:3px solid var(--lime);font-size:.92rem}
 .teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
@@ -596,6 +598,9 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 @media(max-width:760px){.auth-note{display:none}}
 @media(max-width:760px){.auth{grid-template-columns:1fr}.auth-side{order:-1;padding:1.3rem}.auth-side ul{display:none}.auth-side h2{margin:0}}
 @media(max-width:600px){.hero{padding:2.2rem 1.2rem}.orb{display:none}}
+.pw{position:relative;display:block}.pw input{width:100%;padding-right:4.5rem}
+.pwb{position:absolute;right:.5rem;top:50%;transform:translateY(-50%);background:none;border:0;color:var(--cy);font:inherit;font-size:.85rem;font-weight:700;cursor:pointer;padding:.2rem .4rem}
+.pwb:hover{color:var(--lime)}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
@@ -611,7 +616,11 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
 <a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
 <p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
-<p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer></body></html>"""
+<p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer><script nonce="{{ nonce }}">
+document.querySelectorAll('.pw .pwb').forEach(function(b){b.addEventListener('click',function(){
+var i=b.parentNode.querySelector('input'),s=i.type==='password';i.type=s?'text':'password';
+b.textContent=s?'Hide':'Show';b.setAttribute('aria-pressed',s)})});
+</script></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
 <div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
 <h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
@@ -685,7 +694,8 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
       </fieldset>
       <label>Full name<input name="name" required maxlength="60" autocomplete="name" placeholder="Juan Dela Cruz"></label>
       <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
-      <label>Password<input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"></label>
+      <label>Password<span class="pw"><input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <label>Confirm password<span class="pw"><input type="password" name="confirm" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="Type it again"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
       <p class="terms">By signing up you agree that reservation deposits are non-refundable
         and that your details are handled under the Data Privacy Act of 2012.</p>
       <button class="go">Sign up</button>
@@ -701,7 +711,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
     <p class="mut">Log in to book courts, pay deposits and see your history.</p>
     <form class="f" method="post">{{ csrf() }}
       <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
-      <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+      <label>Password<span class="pw"><input type="password" name="password" required autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
       <button class="go">Log in</button>
     </form>
     <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
